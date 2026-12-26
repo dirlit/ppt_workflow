@@ -1,0 +1,11 @@
+{
+  "tool": "officecli",
+  "repo": "iOfficeAI/OfficeCLI",
+  "version": "v1.0.166",
+  "platform": "win-x64",
+  "asset": "officecli-win-x64.exe",
+  "downloadUrl": "https://github.com/iOfficeAI/OfficeCLI/releases/download/v1.0.166/officecli-win-x64.exe",
+  "checksumsUrl": "https://github.com/iOfficeAI/OfficeCLI/releases/download/v1.0.166/SHA256SUMS",
+  "sha256": "bb070c12e3b232d478232f1e701b897ceb9ef4bef1a2a606a79fcf58de0a8dbf",
+  "localRelativePath": "ppt_workflow\\sidecar\\officecli\\v1.0.166\\officecli-win-x64.exe"
+}

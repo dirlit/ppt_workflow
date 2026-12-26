@@ -1,0 +1,20 @@
+{
+  "name": "ppt-workflow",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "M1 pure TypeScript core, OOXML inspection, and OfficeCLI sidecar compiler for ppt_workflow",
+  "engines": {
+    "node": ">=24.0.0"
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "jszip": "^3.10.2"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.12",
+    "typescript": "^7.1.2"
+  }
+}

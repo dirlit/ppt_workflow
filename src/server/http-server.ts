@@ -14,6 +14,7 @@ import { createCompiler } from '../core/compiler.ts';
 import { WorkspacePathError } from '../core/workspace-store.ts';
 import { handleWorkspaceRoutes, HttpRouteError, type RouteContext } from './routes-workspace.ts';
 import { handleDeckRoutes, type RenderFrameCache } from './routes-deck.ts';
+import { handleM3Routes } from './routes-m3.ts';
 
 const LOOPBACK_HOST = '127.0.0.1' as const;
 const DEFAULT_MAX_BODY_BYTES = 16 * 1024 * 1024;
@@ -198,7 +199,8 @@ export async function startCoreDaemon(options: DaemonOptions): Promise<DaemonHan
 
         const handled =
           (await handleWorkspaceRoutes(req, res, url, routeCtx)) ||
-          (await handleDeckRoutes(req, res, url, routeCtx, renderCache));
+          (await handleDeckRoutes(req, res, url, routeCtx, renderCache)) ||
+          (await handleM3Routes(req, res, url, routeCtx));
 
         if (!handled) {
           sendJson(res, 404, { ok: false, error: { code: 'NOT_FOUND', message: `Route not found: ${url.pathname}` } });

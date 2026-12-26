@@ -6,8 +6,8 @@
 import { IR_SCHEMA_VERSION } from '../types/ir.ts';
 import type {
   BBox, BlockIR, BlockKind, CanvasSize, ChartKind, ChartMorphMode,
-  DeckIR, DiagnosticItem, ShapePreset, SlideIR, StreamPreset,
-  StyleProfile, TextAlign, WorkspaceConfig,
+  DeckIR, DiagnosticItem, MorphEnterMode, ShapePreset, SlideIR, StreamPreset,
+  StyleProfile, TargetHost, TextAlign, WorkspaceConfig,
 } from '../types/ir.ts';
 
 export interface ValidationResult<T> {
@@ -27,6 +27,8 @@ const VALID_ALIGNS: ReadonlySet<string> = new Set<TextAlign>(['left', 'center', 
 const VALID_PRESETS: ReadonlySet<string> = new Set<ShapePreset>(['rect', 'roundRect', 'ellipse', 'line']);
 const VALID_CHART_KINDS: ReadonlySet<string> = new Set<ChartKind>(['bar', 'line', 'pie', 'scatter']);
 const VALID_MORPH_MODES: ReadonlySet<string> = new Set<ChartMorphMode>(['native_progressive', 'static_vector_morph']);
+const VALID_MORPH_ENTERS: ReadonlySet<string> = new Set<MorphEnterMode>(['none', 'ghost']);
+const VALID_HOSTS: ReadonlySet<string> = new Set<TargetHost>(['ppt365', 'wps', 'generic']);
 const VALID_STREAMS: ReadonlySet<string> = new Set<StreamPreset>(['research', 'competition', 'custom']);
 const MAX_BLOCK_DEPTH = 8;
 
@@ -189,6 +191,7 @@ function validateBlock(
 
   checkOptSafeId(raw.morphId, `${path}.morphId`, 'morphId', errors, ctx);
   checkOptSafeId(raw.partRole, `${path}.partRole`, 'partRole', errors, ctx);
+  checkOptEnum(raw.morphEnter, VALID_MORPH_ENTERS, `${path}.morphEnter`, 'morphEnter', errors, ctx);
   if (raw.sourceRef !== undefined) {
     if (!isRecord(raw.sourceRef) || !isNonEmptyStr(raw.sourceRef.uri)) {
       pushErr(errors, 'SCHEMA_TYPE', `${path}.sourceRef`, 'sourceRef must have a non-empty uri', ctx);
@@ -239,6 +242,8 @@ export function validateDeckIR(input: unknown): ValidationResult<DeckIR> {
       seenSlides.add(s.slideId);
     }
     checkOptHex(s.backgroundHex, `${sPath}.backgroundHex`, errors, { slideId });
+    if (s.morphDurationMs !== undefined) checkNumRange(s.morphDurationMs, 0, 60000, false, `${sPath}.morphDurationMs`, errors, { slideId });
+    checkOptEnum(s.targetHost, VALID_HOSTS, `${sPath}.targetHost`, 'targetHost', errors, { slideId });
     for (const k of ['title', 'layoutName', 'speakerNotes'] as const) {
       if (s[k] !== undefined && typeof s[k] !== 'string') pushErr(errors, 'SCHEMA_TYPE', `${sPath}.${k}`, `${k} must be a string`, { slideId });
     }

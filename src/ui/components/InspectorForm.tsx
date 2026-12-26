@@ -1,6 +1,8 @@
 import { useEffect, useMemo, useState } from 'react';
 import katex from 'katex';
-import type { BlockIR, ChartKind, ChartMorphMode, DeckPatchOp, ShapePreset, SlideIR } from '../../types/ir.ts';
+import type { BlockIR, ChartKind, DeckPatchOp, ShapePreset, SlideIR, SourceRef } from '../../types/ir.ts';
+import type { MorphLinkReport } from '../../types/morph.ts';
+import { MorphBindPanel } from './MorphBindPanel.tsx';
 
 export type ByokProviderChoice = 'openai' | 'gemini' | 'anthropic';
 
@@ -14,11 +16,13 @@ export interface InMemoryByokState {
 export interface InspectorFormProps {
   readonly slide: SlideIR | null;
   readonly selectedBlock: BlockIR | null;
+  readonly morphLinks: MorphLinkReport | null;
   readonly byok: InMemoryByokState;
   readonly busy: boolean;
   readonly onByokChange: (next: InMemoryByokState) => void;
   readonly onApplyPatches: (ops: readonly DeckPatchOp[], summary: string) => Promise<void>;
   readonly onGlobalAiInstruct: (instruction: string) => Promise<void>;
+  readonly onExportSlice: (slideId: string) => Promise<void>;
 }
 
 const DEFAULT_MODELS: Record<ByokProviderChoice, string> = {
@@ -50,7 +54,7 @@ function computeTwoColOps(slide: SlideIR, ratio: '4:6' | '5:5' | '6:4' | 'swap')
 }
 
 export function InspectorForm(props: InspectorFormProps) {
-  const { slide, selectedBlock, byok, busy, onByokChange, onApplyPatches, onGlobalAiInstruct } = props;
+  const { slide, selectedBlock, morphLinks, byok, busy, onByokChange, onApplyPatches, onGlobalAiInstruct, onExportSlice } = props;
   const [globalPrompt, setGlobalPrompt] = useState('');
   const [notesDraft, setNotesDraft] = useState('');
   const [textDraft, setTextDraft] = useState('');
@@ -59,7 +63,6 @@ export function InspectorForm(props: InspectorFormProps) {
   const [displayMath, setDisplayMath] = useState(true);
   const [chartKind, setChartKind] = useState<ChartKind>('bar');
   const [chartTitle, setChartTitle] = useState('');
-  const [chartMorph, setChartMorph] = useState<ChartMorphMode>('native_progressive');
   const [chartCats, setChartCats] = useState('');
   const [chartSeries, setChartSeries] = useState<Array<{ name: string; values: string; colorHex: string }>>([]);
   const [tableHeaders, setTableHeaders] = useState<string[]>([]);
@@ -67,6 +70,9 @@ export function InspectorForm(props: InspectorFormProps) {
   const [svgDraft, setSvgDraft] = useState('');
   const [shapePreset, setShapePreset] = useState<ShapePreset>('rect');
   const [shapeFill, setShapeFill] = useState('#F4F4F4');
+  const [srcUri, setSrcUri] = useState('');
+  const [srcLabel, setSrcLabel] = useState('');
+  const [srcPage, setSrcPage] = useState('');
 
   useEffect(() => { setNotesDraft(slide?.speakerNotes ?? ''); }, [slide?.slideId, slide?.speakerNotes]);
   useEffect(() => {
@@ -77,7 +83,6 @@ export function InspectorForm(props: InspectorFormProps) {
     setDisplayMath(selectedBlock.math?.displayMode ?? true);
     setChartKind(selectedBlock.chart?.chartKind ?? 'bar');
     setChartTitle(selectedBlock.chart?.title ?? '');
-    setChartMorph(selectedBlock.chart?.morphMode ?? 'native_progressive');
     setChartCats((selectedBlock.chart?.categories ?? []).join(', '));
     setChartSeries((selectedBlock.chart?.series ?? []).map((s) => ({
       name: s.name, values: s.values.join(', '), colorHex: s.colorHex ?? '#0F62FE',
@@ -87,6 +92,9 @@ export function InspectorForm(props: InspectorFormProps) {
     setSvgDraft(selectedBlock.svg?.svgXml ?? '');
     setShapePreset(selectedBlock.shape?.preset ?? 'rect');
     setShapeFill(selectedBlock.shape?.fillHex ?? '#F4F4F4');
+    setSrcUri(selectedBlock.sourceRef?.uri ?? '');
+    setSrcLabel(selectedBlock.sourceRef?.label ?? '');
+    setSrcPage(selectedBlock.sourceRef?.page !== undefined ? String(selectedBlock.sourceRef.page) : '');
   }, [selectedBlock]);
 
   const katexHtml = useMemo(
@@ -212,11 +220,8 @@ export function InspectorForm(props: InspectorFormProps) {
               <select className="select" value={chartKind} onChange={(e) => setChartKind(e.target.value as ChartKind)}>
                 <option value="bar">柱状图</option><option value="line">折线图</option><option value="pie">饼图</option><option value="scatter">散点图</option>
               </select>
-              <select className="select" value={chartMorph} onChange={(e) => setChartMorph(e.target.value as ChartMorphMode)}>
-                <option value="native_progressive">原生可编辑</option><option value="static_vector_morph">矢量平滑切换</option>
-              </select>
+              <input className="input" placeholder="图表标题" value={chartTitle} onChange={(e) => setChartTitle(e.target.value)} />
             </div>
-            <input className="input" placeholder="图表标题" value={chartTitle} onChange={(e) => setChartTitle(e.target.value)} />
             <input className="input tabular" placeholder="分类 (逗号分隔)" value={chartCats} onChange={(e) => setChartCats(e.target.value)} />
             {chartSeries.map((s, idx) => (
               <div key={idx} className="field-grid-2">
@@ -233,7 +238,7 @@ export function InspectorForm(props: InspectorFormProps) {
                   values: s.values.split(',').map((v) => Number(v.trim())).filter((n) => Number.isFinite(n)),
                   colorHex: s.colorHex,
                 }));
-                void onApplyPatches([{ op: 'block_patch', slideId: sId, blockId: bId, patch: { chart: { chartKind, title: chartTitle || undefined, categories, series, morphMode: chartMorph } } }], `更新图表 ${bId}`);
+                void onApplyPatches([{ op: 'block_patch', slideId: sId, blockId: bId, patch: { chart: { chartKind, title: chartTitle || undefined, categories, series, morphMode: selectedBlock.chart?.morphMode ?? 'native_progressive' } } }], `更新图表 ${bId}`);
               }}
             >应用图表数据</button>
           </section>
@@ -277,6 +282,41 @@ export function InspectorForm(props: InspectorFormProps) {
             <button type="button" className="btn btn-primary btn-xs" disabled={busy} onClick={() => void onApplyPatches([{ op: 'block_patch', slideId: sId, blockId: bId, patch: { shape: { ...(selectedBlock.shape ?? {}), preset: shapePreset, fillHex: shapeFill } } }], `更新图形 ${bId}`)}>应用图形</button>
           </section>
         )}
+
+        <MorphBindPanel
+          slide={slide} block={selectedBlock} morphLinks={morphLinks} busy={busy}
+          onApplyPatches={onApplyPatches} onExportSlice={onExportSlice}
+        />
+
+        <section className="section-card">
+          <div className="section-header">
+            <h2 className="section-title">科研数据溯源 (sourceRef)</h2>
+            {selectedBlock.sourceRef && <span className="badge badge-ok">已溯源</span>}
+          </div>
+          <input className="input tabular" placeholder="出处 URI / DOI / 论文路径 (必填)" value={srcUri} onChange={(e) => setSrcUri(e.target.value)} />
+          <div className="field-grid-2">
+            <input className="input" placeholder="简短标签 (如 Table 2)" value={srcLabel} onChange={(e) => setSrcLabel(e.target.value)} />
+            <input type="number" className="input tabular" min={1} placeholder="页码" value={srcPage} onChange={(e) => setSrcPage(e.target.value)} />
+          </div>
+          <div className="field-grid-2">
+            <button
+              type="button" className="btn btn-primary btn-xs" disabled={busy || !srcUri.trim()}
+              onClick={() => {
+                const pageNum = srcPage.trim() ? Math.floor(Number(srcPage)) : undefined;
+                const ref: SourceRef = {
+                  uri: srcUri.trim(),
+                  ...(srcLabel.trim() ? { label: srcLabel.trim() } : {}),
+                  ...(pageNum !== undefined && Number.isInteger(pageNum) && pageNum >= 1 ? { page: pageNum } : {}),
+                };
+                void onApplyPatches([{ op: 'block_patch', slideId: sId, blockId: bId, patch: { sourceRef: ref } }], `保存溯源 ${bId}`);
+              }}
+            >保存溯源</button>
+            <button
+              type="button" className="btn btn-xs" disabled={busy || !selectedBlock.sourceRef}
+              onClick={() => void onApplyPatches([{ op: 'block_patch', slideId: sId, blockId: bId, patch: { sourceRef: null } }], `清除溯源 ${bId}`)}
+            >清除</button>
+          </div>
+        </section>
 
         <section className="section-card">
           <h2 className="section-title">结构化版式比例预设</h2>

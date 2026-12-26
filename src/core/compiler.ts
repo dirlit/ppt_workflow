@@ -1,7 +1,7 @@
 /**
  * Core compiler facade unifying IR schema validation, SFNT layout linting,
- * template inspection, OfficeCLI clean-room compilation, bbox extraction,
- * and OOXML package verification via explicit dependency injection.
+ * template inspection, M3 Morph flattening, OfficeCLI clean-room compilation,
+ * OOXML Morph sanitization, slice export, bbox extraction, and OOXML verification.
  */
 
 import type {
@@ -12,10 +12,19 @@ import type {
   SlideRenderManifest,
   TemplateManifest,
 } from '../types/ir.ts';
+import type {
+  FlattenedMorphPlan,
+  OoxmlPostProcResult,
+  SliceExportResult,
+} from '../types/morph.ts';
 import {
   extractAllSlideBBoxes as defaultExtractAllSlideBBoxes,
   extractSlideBBoxes as defaultExtractSlideBBoxes,
 } from '../ooxml/bbox-extract.ts';
+import { planDeckMorph } from '../ooxml/morph-flatten.ts';
+import {
+  postProcessMorphPptx as defaultPostProcessMorphPptx,
+} from '../ooxml/ooxml-postproc.ts';
 import {
   checkOoxmlPackage as defaultCheckOoxmlPackage,
   type OoxmlCheckOptions,
@@ -37,6 +46,12 @@ import {
   validateDeckIR,
 } from './ir-schema.ts';
 import { lintDeckLayout, type LayoutLintOptions } from './layout-lint.ts';
+import {
+  exportSlideSlice,
+  type SliceExportRequest,
+} from './slice-export.ts';
+
+export type { SliceExportRequest } from './slice-export.ts';
 
 export interface CompilerDependencies {
   readonly binaryPath?: string;
@@ -46,6 +61,7 @@ export interface CompilerDependencies {
   readonly lintOptions?: LayoutLintOptions;
   readonly compileDeckToPptx?: (deck: DeckIR, options: CompileOptions) => Promise<BuildDeckResult>;
   readonly renderSlideSlice?: (deck: DeckIR, options: RenderSlideOptions) => Promise<SlideRenderManifest>;
+  readonly postProcessMorphPptx?: (pptxPath: string, plan: FlattenedMorphPlan) => Promise<OoxmlPostProcResult>;
   readonly extractSlideBBoxes?: (pptxPath: string, slideIndex?: number) => Promise<readonly BBoxEntry[]>;
   readonly extractAllSlideBBoxes?: (pptxPath: string) => Promise<ReadonlyMap<number, readonly BBoxEntry[]>>;
   readonly checkOoxmlPackage?: (pptxPath: string, options?: OoxmlCheckOptions) => Promise<OoxmlCheckResult>;
@@ -90,6 +106,8 @@ export interface BuildDeckOutcome {
   readonly deckId: string;
   readonly lint: LintReport;
   readonly build?: BuildDeckResult;
+  readonly morphPlan?: FlattenedMorphPlan;
+  readonly postProc?: OoxmlPostProcResult;
   readonly ooxmlCheck?: OoxmlCheckResult;
   readonly bboxesBySlide?: ReadonlyMap<number, readonly BBoxEntry[]>;
 }
@@ -99,6 +117,7 @@ export interface CoreCompiler {
   inspectTemplate(templatePath: string, options?: InspectTemplateOptions): Promise<TemplateManifest>;
   renderSlide(deck: DeckIR, request: RenderSlideRequest): Promise<RenderSlideOutcome>;
   buildDeck(deck: DeckIR, request: BuildDeckRequest): Promise<BuildDeckOutcome>;
+  buildSlice(deck: DeckIR, request: SliceExportRequest): Promise<SliceExportResult>;
 }
 
 function resolveSlideIndex(deck: DeckIR, request: RenderSlideRequest): number {
@@ -128,10 +147,7 @@ function collectDeckBlockIds(deck: DeckIR): string[] {
 
 function mergeLintOptions(base?: LayoutLintOptions, override?: LayoutLintOptions): LayoutLintOptions | undefined {
   if (!base && !override) return undefined;
-  return {
-    ...(base ?? {}),
-    ...(override ?? {}),
-  };
+  return { ...(base ?? {}), ...(override ?? {}) };
 }
 
 function buildCompileOptions(
@@ -166,6 +182,7 @@ function buildCompileOptions(
 export function createCompiler(deps: CompilerDependencies = {}): CoreCompiler {
   const compileFn = deps.compileDeckToPptx ?? defaultCompileDeckToPptx;
   const renderFn = deps.renderSlideSlice ?? defaultRenderSlideSlice;
+  const postProcFn = deps.postProcessMorphPptx ?? defaultPostProcessMorphPptx;
   const extractAllFn = deps.extractAllSlideBBoxes ?? defaultExtractAllSlideBBoxes;
   const extractOneFn = deps.extractSlideBBoxes ?? defaultExtractSlideBBoxes;
   const checkFn = deps.checkOoxmlPackage ?? defaultCheckOoxmlPackage;
@@ -238,13 +255,19 @@ export function createCompiler(deps: CompilerDependencies = {}): CoreCompiler {
         return { ok: false, deckId: validDeck.deckId, lint };
       }
 
+      const morphPlan = planDeckMorph(validDeck);
       const compileOpts = buildCompileOptions(deps, request, validDeck.templatePath);
-      const build = await compileFn(validDeck, compileOpts);
+      const build = await compileFn(morphPlan.compiledDeck, compileOpts);
+      const postProc = await postProcFn(build.pptxPath, morphPlan);
       const bboxesBySlide = await extractAllFn(build.pptxPath);
 
       const shouldVerify = request.verifyOoxml ?? true;
       const ooxmlCheck = shouldVerify
-        ? await checkFn(build.pptxPath, { expectedBlockIds: collectDeckBlockIds(validDeck) })
+        ? await checkFn(build.pptxPath, {
+            expectedBlockIds: collectDeckBlockIds(validDeck),
+            morphWhitelistBySlide: morphPlan.whitelistBySlide,
+            requireMorphSlides: morphPlan.morphSlideNumbers,
+          })
         : undefined;
 
       const ok = (ooxmlCheck ? ooxmlCheck.ok : true) && (!request.failOnLintError || lint.ok);
@@ -253,9 +276,28 @@ export function createCompiler(deps: CompilerDependencies = {}): CoreCompiler {
         deckId: validDeck.deckId,
         lint,
         build,
+        morphPlan,
+        postProc,
         ...(ooxmlCheck !== undefined ? { ooxmlCheck } : {}),
         bboxesBySlide,
       };
+    },
+
+    async buildSlice(deck: DeckIR, request: SliceExportRequest): Promise<SliceExportResult> {
+      const mergedReq: SliceExportRequest = {
+        ...request,
+        ...(request.binaryPath === undefined && deps.binaryPath !== undefined ? { binaryPath: deps.binaryPath } : {}),
+        ...(request.lockPath === undefined && deps.lockPath !== undefined ? { lockPath: deps.lockPath } : {}),
+        ...(request.locale === undefined && deps.locale !== undefined ? { locale: deps.locale } : {}),
+        ...(request.verifyBinaryHash === undefined && deps.verifyBinaryHash !== undefined
+          ? { verifyBinaryHash: deps.verifyBinaryHash }
+          : {}),
+      };
+      return exportSlideSlice(deck, mergedReq, {
+        compileDeckToPptx: compileFn,
+        postProcessMorphPptx: postProcFn,
+        checkOoxmlPackage: checkFn,
+      });
     },
   };
 }
@@ -279,4 +321,8 @@ export function renderSlide(deck: DeckIR, request: RenderSlideRequest): Promise<
 
 export function buildDeck(deck: DeckIR, request: BuildDeckRequest): Promise<BuildDeckOutcome> {
   return defaultCompiler.buildDeck(deck, request);
+}
+
+export function buildSlice(deck: DeckIR, request: SliceExportRequest): Promise<SliceExportResult> {
+  return defaultCompiler.buildSlice(deck, request);
 }

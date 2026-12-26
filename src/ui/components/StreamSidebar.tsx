@@ -1,7 +1,8 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import type {
   DeckIR, DensityLevel, LintReport, StreamPreset, StyleProfile, TemplateManifest, WorkspaceConfig,
 } from '../../types/ir.ts';
+import type { MorphLinkReport, PacingBudgetReport } from '../../types/morph.ts';
 
 export interface StreamSidebarProps {
   readonly streams: readonly string[];
@@ -12,6 +13,9 @@ export interface StreamSidebarProps {
   readonly deck: DeckIR | null;
   readonly activeSlideId: string | null;
   readonly lintReport: LintReport | null;
+  readonly morphLinks: MorphLinkReport | null;
+  readonly pacingReport: PacingBudgetReport | null;
+  readonly activeMorphId: string | null;
   readonly busy: boolean;
   readonly canPickNativeFile: boolean;
   readonly onSelectStream: (streamId: string) => void;
@@ -19,6 +23,7 @@ export interface StreamSidebarProps {
   readonly onSaveStyle: (profile: StyleProfile) => Promise<void>;
   readonly onImportTemplate: (templatePath?: string) => Promise<void>;
   readonly onSelectSlide: (slideId: string) => void;
+  readonly onSelectMorphAnchor: (slideId: string, blockId: string, morphId: string) => void;
   readonly onAddSlide: () => Promise<void>;
 }
 
@@ -38,8 +43,8 @@ function getSlideHealth(slideId: string, lint: LintReport | null): 'green' | 'ye
 export function StreamSidebar(props: StreamSidebarProps) {
   const {
     streams, activeStreamId, workspaceConfig, styleProfile, templateManifest,
-    deck, activeSlideId, lintReport, busy, canPickNativeFile,
-    onSelectStream, onCreateStream, onSaveStyle, onImportTemplate, onSelectSlide, onAddSlide,
+    deck, activeSlideId, lintReport, morphLinks, pacingReport, activeMorphId, busy, canPickNativeFile,
+    onSelectStream, onCreateStream, onSaveStyle, onImportTemplate, onSelectSlide, onSelectMorphAnchor, onAddSlide,
   } = props;
 
   const [showCreate, setShowCreate] = useState(false);
@@ -50,6 +55,10 @@ export function StreamSidebar(props: StreamSidebarProps) {
   const [styleOpen, setStyleOpen] = useState(false);
 
   useEffect(() => { setDraftStyle(styleProfile); }, [styleProfile]);
+  const maxPacingSec = useMemo(
+    () => Math.max(30, ...(pacingReport?.slides.map((s) => s.estimatedSeconds) ?? [60])),
+    [pacingReport],
+  );
 
   async function handleQuickCreate() {
     const trimmed = newName.trim() || `stream-${Date.now().toString(36).slice(-4)}`;
@@ -179,24 +188,58 @@ export function StreamSidebar(props: StreamSidebarProps) {
             {(deck?.slides ?? []).map((slide, idx) => {
               const health = getSlideHealth(slide.slideId, lintReport);
               const overflowCount = lintReport?.overflows.filter((o) => o.slideId === slide.slideId && o.overflow_px > 0).length ?? 0;
+              const pacing = pacingReport?.slides.find((p) => p.slideId === slide.slideId);
+              const anchors = (morphLinks?.entries ?? []).flatMap((entry) =>
+                entry.occurrences.filter((occ) => occ.slideId === slide.slideId).map((occ) => ({ entry, occ })),
+              );
               return (
-                <button
+                <div
                   key={slide.slideId}
-                  type="button"
+                  role="button"
+                  tabIndex={0}
                   className={`slide-thumb ${slide.slideId === activeSlideId ? 'active' : ''}`}
                   onClick={() => onSelectSlide(slide.slideId)}
+                  onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); onSelectSlide(slide.slideId); } }}
                 >
-                  <div style={{ minWidth: 0, flex: 1 }}>
-                    <div style={{ fontWeight: 600, fontSize: 12, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                      <span className="tabular" style={{ marginRight: 6, color: 'var(--text-muted)' }}>{String(idx + 1).padStart(2, '0')}</span>
-                      {slide.title || slide.slideId}
+                  <div className="slide-thumb-head">
+                    <div style={{ minWidth: 0, flex: 1 }}>
+                      <div style={{ fontWeight: 600, fontSize: 12, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                        <span className="tabular" style={{ marginRight: 6, color: 'var(--text-muted)' }}>{String(idx + 1).padStart(2, '0')}</span>
+                        {slide.title || slide.slideId}
+                      </div>
+                      <div style={{ fontSize: 11, color: 'var(--text-secondary)' }}>
+                        {slide.blocks.length} 区块{overflowCount > 0 ? ` · 溢框 ${overflowCount}` : ''}
+                      </div>
                     </div>
-                    <div style={{ fontSize: 11, color: 'var(--text-secondary)' }}>
-                      {slide.blocks.length} 区块{overflowCount > 0 ? ` · 溢框 ${overflowCount}` : ''}
-                    </div>
+                    <span className={`lamp lamp-${health}`} title={health === 'red' ? '存在溢框或硬错' : health === 'yellow' ? '存在碰撞或告警' : '布局洁净'} />
                   </div>
-                  <span className={`lamp lamp-${health}`} title={health === 'red' ? '存在溢框或硬错' : health === 'yellow' ? '存在碰撞或告警' : '布局洁净'} />
-                </button>
+                  {pacing && (
+                    <div className="thumb-pacing" title={pacing.hint ?? `答辩预估 ${Math.round(pacing.estimatedSeconds)}s`}>
+                      <div className="pacing-track">
+                        <div className={`pacing-fill pacing-${pacing.severity}`} style={{ width: `${Math.min(100, Math.round((pacing.estimatedSeconds / maxPacingSec) * 100))}%` }} />
+                      </div>
+                      <span className="tabular">{Math.round(pacing.estimatedSeconds)}s</span>
+                    </div>
+                  )}
+                  {anchors.length > 0 && (
+                    <div className="morph-capsule-row">
+                      {anchors.map(({ entry, occ }) => (
+                        <button
+                          key={`${entry.morphId}:${occ.blockId}`}
+                          type="button"
+                          className={`morph-capsule ${activeMorphId === entry.morphId ? 'active' : ''}`}
+                          style={{ borderColor: entry.colorHex }}
+                          title={`!!${entry.morphId}${occ.partRole ? `__${occ.partRole}` : ''} (${entry.status}) · 点击定位 ${occ.blockId}`}
+                          onClick={(e) => { e.stopPropagation(); onSelectMorphAnchor(slide.slideId, occ.blockId, entry.morphId); }}
+                        >
+                          <span className="morph-dot" style={{ background: entry.colorHex }} />
+                          <span className="tabular">{entry.morphId}</span>
+                          {entry.status !== 'paired' && <span>⚠</span>}
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                </div>
               );
             })}
           </div>

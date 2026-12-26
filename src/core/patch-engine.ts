@@ -123,7 +123,7 @@ function applyBlockPatchChanges(
   if (patch.math !== undefined) next.math = mergeDefined(block.math, patch.math);
   if (patch.svg !== undefined) next.svg = mergeDefined(block.svg, patch.svg);
 
-  for (const key of ['morphId', 'partRole', 'sourceRef'] as const) {
+  for (const key of ['morphId', 'partRole', 'morphEnter', 'sourceRef'] as const) {
     const val = patch[key];
     if (val === null) delete next[key];
     else if (val !== undefined) next[key] = val;
@@ -133,7 +133,7 @@ function applyBlockPatchChanges(
 
 function applySlidePatchChanges(slide: SlideIR, patch: SlidePatchChanges): SlideIR {
   const next: Record<string, unknown> = { ...slide };
-  for (const key of ['title', 'layoutName', 'backgroundHex', 'speakerNotes'] as const) {
+  for (const key of ['title', 'layoutName', 'backgroundHex', 'speakerNotes', 'morphDurationMs', 'targetHost'] as const) {
     const val = patch[key];
     if (val === null) delete next[key];
     else if (val !== undefined) next[key] = val;

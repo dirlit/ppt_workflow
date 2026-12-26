@@ -19,6 +19,8 @@ export type TextAlign = 'left' | 'center' | 'right';
 export type ShapePreset = 'rect' | 'roundRect' | 'ellipse' | 'line';
 export type ChartKind = 'bar' | 'line' | 'pie' | 'scatter';
 export type ChartMorphMode = 'native_progressive' | 'static_vector_morph';
+export type TargetHost = 'ppt365' | 'wps' | 'generic';
+export type MorphEnterMode = 'none' | 'ghost';
 
 export interface TextContent {
   readonly value: string;
@@ -88,6 +90,7 @@ export interface BlockIR {
   readonly locked: boolean;
   readonly morphId?: string;
   readonly partRole?: string;
+  readonly morphEnter?: MorphEnterMode;
   readonly sourceRef?: SourceRef;
   readonly text?: TextContent;
   readonly shape?: ShapeContent;
@@ -104,6 +107,8 @@ export interface SlideIR {
   readonly layoutName?: string;
   readonly backgroundHex?: string;
   readonly speakerNotes?: string;
+  readonly morphDurationMs?: number;
+  readonly targetHost?: TargetHost;
   readonly blocks: readonly BlockIR[];
 }
 
@@ -140,6 +145,7 @@ export interface BlockPatchChanges {
   readonly bbox?: BBox;
   readonly morphId?: string | null;
   readonly partRole?: string | null;
+  readonly morphEnter?: MorphEnterMode | null;
   readonly sourceRef?: SourceRef | null;
   readonly text?: TextContent;
   readonly shape?: ShapeContent;
@@ -154,6 +160,8 @@ export interface SlidePatchChanges {
   readonly layoutName?: string | null;
   readonly backgroundHex?: string | null;
   readonly speakerNotes?: string | null;
+  readonly morphDurationMs?: number | null;
+  readonly targetHost?: TargetHost | null;
 }
 
 export interface SlideAddOp { readonly op: 'slide_add'; readonly slide: SlideIR; readonly index?: number; }

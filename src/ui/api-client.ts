@@ -3,10 +3,12 @@
  * Attaches `Authorization: Bearer <token>` and works in both Electron preload & browser dev modes.
  */
 
+import { DEFAULT_CANVAS_16_9, IR_SCHEMA_VERSION } from '../types/ir.ts';
 import type {
   DeckIR, DeckPatchOp, DiagnosticItem, LintReport, LockConflict,
-  LockResolution, OoxmlCheckResult, StreamPreset, StyleProfile, TemplateManifest, WorkspaceConfig,
+  LockResolution, OoxmlCheckResult, SlideIR, StreamPreset, StyleProfile, TargetHost, TemplateManifest, WorkspaceConfig,
 } from '../types/ir.ts';
+import type { ExemplarSlide, MorphLinkReport, PreflightReport, SliceExportResult } from '../types/morph.ts';
 import type { ByokConfig, ByokError, SlideRenderResult, SnapshotDiff, SnapshotListItem } from '../types/workflow.ts';
 
 export interface DesktopBridge {
@@ -67,6 +69,21 @@ export interface AiInstructApiResponse {
 
 export function hasDesktopBridge(): boolean {
   return typeof window !== 'undefined' && typeof window.pptwfDesktop !== 'undefined';
+}
+
+export function createStarterDeck(sid: string, title: string): DeckIR {
+  return {
+    schemaVersion: IR_SCHEMA_VERSION, deckId: `${sid}-deck`, title, canvas: DEFAULT_CANVAS_16_9,
+    slides: [{
+      slideId: 'slide-1', title: '实验总览', backgroundHex: '#FFFFFF', speakerNotes: '概述实验设置与核心指标对比。',
+      blocks: [
+        { blockId: 'blk-title', kind: 'text', bbox: { x: 48, y: 32, w: 1184, h: 64 }, locked: false, text: { value: title, fontFamily: 'Microsoft YaHei', fontSizePt: 28, bold: true, colorHex: '#161616' } },
+        { blockId: 'blk-chart', kind: 'chart', bbox: { x: 48, y: 120, w: 576, h: 420 }, locked: false, chart: { chartKind: 'bar', title: '消融准确率 (%)', categories: ['Base', '+Lint', '+Chart'], series: [{ name: 'Top-1', values: [78.4, 84.9, 91.2], colorHex: '#0F62FE' }], showLegend: true, morphMode: 'native_progressive' } },
+        { blockId: 'blk-math', kind: 'math', bbox: { x: 656, y: 120, w: 576, h: 180 }, locked: false, math: { latex: '\\mathcal{L} = \\mathcal{L}_{task} + \\lambda \\sum_{i} \\max(0, o_i)', displayMode: true, fontSizePt: 20 } },
+        { blockId: 'blk-summary', kind: 'text', bbox: { x: 656, y: 324, w: 576, h: 216 }, locked: false, text: { value: '1. 原生图表内置数据表。\n2. OMML 原生公式。\n3. 8px 栅格与 SFNT 预警。', fontFamily: 'Microsoft YaHei', fontSizePt: 15, colorHex: '#161616' } },
+      ],
+    }],
+  };
 }
 
 export async function resolveApiConnection(): Promise<ApiConnection> {
@@ -193,5 +210,49 @@ export class DaemonApiClient {
     readonly autoApply: boolean;
   }) {
     return this.request<AiInstructApiResponse>('POST', '/api/ai/instruct', input, [400, 409]);
+  }
+
+  runPreflight(input: { readonly streamId?: string; readonly deckId?: string; readonly deck?: DeckIR; readonly budgetSeconds?: number; readonly targetHost?: TargetHost; readonly templatePath?: string; readonly templateManifest?: TemplateManifest }) {
+    return this.request<{ readonly ok: true; readonly report: PreflightReport }>('POST', '/api/preflight', input);
+  }
+
+  exportSlice(input: { readonly streamId: string; readonly deckId: string; readonly slideId: string; readonly windowSize?: number; readonly fileName?: string; readonly verifyOoxml?: boolean }) {
+    return this.request<SliceExportResult>('POST', '/api/export-slice', input);
+  }
+
+  getMorphLinks(streamId: string, deckId: string, targetHost?: TargetHost) {
+    const qs = targetHost ? `?targetHost=${encodeURIComponent(targetHost)}` : '';
+    return this.request<{ readonly ok: true; readonly streamId: string; readonly deckId: string; readonly links: MorphLinkReport }>(
+      'GET', `/api/morph-links/${encodeURIComponent(streamId)}/${encodeURIComponent(deckId)}${qs}`,
+    );
+  }
+
+  listExemplars(streamId: string) {
+    return this.request<{ readonly ok: true; readonly streamId: string; readonly exemplars: readonly ExemplarSlide[] }>(
+      'GET', `/api/workspaces/${encodeURIComponent(streamId)}/exemplars`,
+    );
+  }
+
+  saveExemplar(
+    streamId: string,
+    input:
+      | { readonly deckId: string; readonly slideId: string; readonly title?: string; readonly tags?: readonly string[] }
+      | { readonly slide: SlideIR; readonly title?: string; readonly tags?: readonly string[]; readonly sourceDeckId?: string; readonly sourceSlideId?: string },
+  ) {
+    return this.request<{ readonly ok: true; readonly exemplar: ExemplarSlide }>(
+      'POST', `/api/workspaces/${encodeURIComponent(streamId)}/exemplars`, input,
+    );
+  }
+
+  deleteExemplar(streamId: string, exemplarId: string) {
+    return this.request<{ readonly ok: true; readonly exemplarId: string; readonly deleted: true }>(
+      'DELETE', `/api/workspaces/${encodeURIComponent(streamId)}/exemplars/${encodeURIComponent(exemplarId)}`,
+    );
+  }
+
+  applyExemplar(streamId: string, exemplarId: string, input: { readonly deckId: string; readonly insertIndex?: number; readonly summary?: string }) {
+    return this.request<{ readonly ok: true; readonly deck: DeckIR; readonly addedSlideId: string; readonly snapshot: SnapshotListItem; readonly lint: LintReport }>(
+      'POST', `/api/workspaces/${encodeURIComponent(streamId)}/exemplars/${encodeURIComponent(exemplarId)}/apply`, input,
+    );
   }
 }

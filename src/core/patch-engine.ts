@@ -8,10 +8,12 @@ import type {
   BlockIR,
   BlockPatchOp,
   DeckIR,
+  DeckPatchOp,
   DiagnosticItem,
   LockResolution,
   PatchResult,
   SlideIR,
+  SlidePatchChanges,
 } from '../types/ir.ts';
 import { validateDeckIR } from './ir-schema.ts';
 import {
@@ -99,6 +101,14 @@ function updateBlockOnSlide(
   return { nextDeck: res.deck };
 }
 
+function mergeDefined<T extends object>(base: T | undefined, patch: Partial<T>): T {
+  const out: Record<string, unknown> = base ? { ...base } : {};
+  for (const [k, v] of Object.entries(patch)) {
+    if (v !== undefined) out[k] = v;
+  }
+  return out as T;
+}
+
 function applyBlockPatchChanges(
   block: BlockIR,
   op: Extract<BlockPatchOp, { op: 'block_patch' }>,
@@ -109,6 +119,9 @@ function applyBlockPatchChanges(
   if (patch.text !== undefined) next.text = patch.text;
   if (patch.shape !== undefined) next.shape = patch.shape;
   if (patch.table !== undefined) next.table = patch.table;
+  if (patch.chart !== undefined) next.chart = mergeDefined(block.chart, patch.chart);
+  if (patch.math !== undefined) next.math = mergeDefined(block.math, patch.math);
+  if (patch.svg !== undefined) next.svg = mergeDefined(block.svg, patch.svg);
 
   for (const key of ['morphId', 'partRole', 'sourceRef'] as const) {
     const val = patch[key];
@@ -118,7 +131,17 @@ function applyBlockPatchChanges(
   return next as unknown as BlockIR;
 }
 
-function executeUncheckedOp(deck: DeckIR, op: BlockPatchOp): ExecOutcome {
+function applySlidePatchChanges(slide: SlideIR, patch: SlidePatchChanges): SlideIR {
+  const next: Record<string, unknown> = { ...slide };
+  for (const key of ['title', 'layoutName', 'backgroundHex', 'speakerNotes'] as const) {
+    const val = patch[key];
+    if (val === null) delete next[key];
+    else if (val !== undefined) next[key] = val;
+  }
+  return next as unknown as SlideIR;
+}
+
+function executeUncheckedOp(deck: DeckIR, op: DeckPatchOp): ExecOutcome {
   switch (op.op) {
     case 'slide_add': {
       const idx = op.index === undefined ? deck.slides.length : Math.max(0, Math.min(op.index, deck.slides.length));
@@ -127,6 +150,12 @@ function executeUncheckedOp(deck: DeckIR, op: BlockPatchOp): ExecOutcome {
     }
     case 'slide_delete': {
       const res = updateSlide(deck, op.slideId, () => null);
+      return res.found
+        ? { nextDeck: res.deck }
+        : { error: errDiag('SLIDE_NOT_FOUND', `Slide "${op.slideId}" not found`, op.slideId) };
+    }
+    case 'slide_patch': {
+      const res = updateSlide(deck, op.slideId, (slide) => applySlidePatchChanges(slide, op.patch));
       return res.found
         ? { nextDeck: res.deck }
         : { error: errDiag('SLIDE_NOT_FOUND', `Slide "${op.slideId}" not found`, op.slideId) };
@@ -168,8 +197,8 @@ function executeUncheckedOp(deck: DeckIR, op: BlockPatchOp): ExecOutcome {
 }
 
 /** Applies a single immutable patch with lock-guard enforcement and full schema re-validation. */
-export function applyPatch(deck: DeckIR, op: BlockPatchOp): PatchResult {
-  const conflict = checkLockGuard(deck, op);
+export function applyPatch(deck: DeckIR, op: DeckPatchOp): PatchResult {
+  const conflict = op.op === 'slide_patch' ? null : checkLockGuard(deck, op);
   if (conflict) {
     return {
       ok: false,
@@ -199,7 +228,7 @@ export function applyPatch(deck: DeckIR, op: BlockPatchOp): PatchResult {
 }
 
 /** Applies a batch of patches atomically: rolls back to original deck if any step fails. */
-export function applyPatches(deck: DeckIR, ops: readonly BlockPatchOp[]): PatchResult {
+export function applyPatches(deck: DeckIR, ops: readonly DeckPatchOp[]): PatchResult {
   let current = deck;
   for (const op of ops) {
     const res = applyPatch(current, op);
@@ -219,7 +248,7 @@ export function applyPatches(deck: DeckIR, ops: readonly BlockPatchOp[]): PatchR
 /** Executes one of the three LockResolution actions (`shrink_target | unlock_temp | cancel`). */
 export function resolveAndApplyPatch(
   deck: DeckIR,
-  op: BlockPatchOp,
+  op: DeckPatchOp,
   resolution: LockResolution,
 ): PatchResult {
   if (resolution === 'cancel') {
@@ -230,7 +259,7 @@ export function resolveAndApplyPatch(
     };
   }
 
-  const conflict = checkLockGuard(deck, op);
+  const conflict = op.op === 'slide_patch' ? null : checkLockGuard(deck, op);
   if (!conflict) return applyPatch(deck, op);
 
   if (resolution === 'shrink_target') {
@@ -255,7 +284,7 @@ export function resolveAndApplyPatch(
         diagnostics: [errDiag('SHRINK_IMPOSSIBLE', 'No non-overlapping shrunk bbox >= min size', conflict.slideId, conflict.lockedBlockId)],
       };
     }
-    const adjustedOp: BlockPatchOp =
+    const adjustedOp: DeckPatchOp =
       op.op === 'block_patch'
         ? { ...op, patch: { ...op.patch, bbox: shrunk } }
         : op.op === 'block_add'

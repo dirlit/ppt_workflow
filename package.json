@@ -8,13 +8,28 @@
     "node": ">=24.0.0"
   },
   "scripts": {
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit",
+    "typecheck:ui": "tsc -p tsconfig.ui.json --noEmit",
+    "dev:ui": "vite",
+    "build:ui": "vite build",
+    "build:shell": "tsc --ignoreConfig shell/main.ts --target ES2023 --module NodeNext --moduleResolution NodeNext --outDir dist/shell --strict --skipLibCheck",
+    "start:app": "npm run build:ui && npm run build:shell && electron dist/shell/main.js",
+    "cli": "node src/cli/pptwf-cli.ts"
   },
   "dependencies": {
-    "jszip": "^3.10.2"
+    "jszip": "^3.10.2",
+    "katex": "^0.19.2",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1"
   },
   "devDependencies": {
+    "@types/katex": "^0.16.8",
     "@types/node": "^26.6.12",
-    "typescript": "^7.1.2"
+    "@types/react": "^19.3.4",
+    "@types/react-dom": "^19.3.0",
+    "@vitejs/plugin-react": "^6.4.0",
+    "electron": "^45.8.2",
+    "typescript": "^7.1.2",
+    "vite": "^8.4.6"
   }
 }

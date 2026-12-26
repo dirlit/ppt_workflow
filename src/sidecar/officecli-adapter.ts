@@ -18,6 +18,9 @@ import type {
   TextContent,
 } from '../types/ir.ts';
 import { extractSlideBBoxes, formatSemanticDescr } from '../ooxml/bbox-extract.ts';
+import { buildChartCommands, embedNativeChartWorkbooksInZip, type CompiledChartRef, type OfficeCliBatchCommand } from './compile-chart.ts';
+import { applyMathOmmlStylingInZip, buildMathCommands, type CompiledMathRef } from './compile-math.ts';
+import { buildSvgCommands, createSvgTempWorkspace, type SvgTempWorkspace } from './compile-svg.ts';
 import { resolveVerifiedSidecarBinary } from './officecli-bin.ts';
 
 export interface CompileOptions {
@@ -41,16 +44,11 @@ export interface BuildDeckResult {
   readonly elapsedMs: number;
 }
 
-interface BatchCommand {
-  readonly command: string;
-  readonly path?: string;
-  readonly parent?: string;
-  readonly type?: string;
-  readonly props?: Record<string, string>;
-  readonly part?: string;
-  readonly xpath?: string;
-  readonly action?: string;
-  readonly xml?: string;
+interface SlideCompileAccum {
+  readonly charts: CompiledChartRef[];
+  readonly maths: CompiledMathRef[];
+  svgWorkspace?: SvgTempWorkspace;
+  svgAssetCount: number;
 }
 
 const DEFAULT_LOCALE = 'zh-CN';
@@ -94,7 +92,7 @@ function flattenBlocksPreOrder(blocks: readonly BlockIR[]): BlockIR[] {
   return flat;
 }
 
-function buildBlockCommand(block: BlockIR, slidePath: string, id: string): BatchCommand {
+function buildBlockCommand(block: BlockIR, slidePath: string, id: string): OfficeCliBatchCommand {
   const baseGeom: Record<string, string> = {
     id,
     name: block.morphId ? `!!${block.morphId}` : block.blockId,
@@ -148,8 +146,13 @@ function buildBlockCommand(block: BlockIR, slidePath: string, id: string): Batch
   return { command: 'add', parent: slidePath, type: 'shape', props: shpProps };
 }
 
-function buildSlideCommands(slide: SlideIR, slideNum: number, hasTemplate: boolean): BatchCommand[] {
-  const cmds: BatchCommand[] = [];
+function buildSlideCommands(
+  slide: SlideIR,
+  slideNum: number,
+  hasTemplate: boolean,
+  accum: SlideCompileAccum,
+): OfficeCliBatchCommand[] {
+  const cmds: OfficeCliBatchCommand[] = [];
   const slideProps: Record<string, string> = {};
   if (hasTemplate && slide.layoutName) slideProps['layout'] = slide.layoutName;
   const bg = normalizeHex(slide.backgroundHex);
@@ -170,6 +173,21 @@ function buildSlideCommands(slide: SlideIR, slideNum: number, hasTemplate: boole
   let nextId = 101;
   for (const block of flattenBlocksPreOrder(slide.blocks)) {
     const id = String(nextId++);
+    if (block.kind === 'chart' && block.chart) {
+      cmds.push(...buildChartCommands(block, slidePath, id));
+      accum.charts.push({ slideNumber: slideNum, shapeId: id, blockId: block.blockId, chart: block.chart });
+      continue;
+    }
+    if (block.kind === 'math' && block.math) {
+      cmds.push(...buildMathCommands(block, slidePath, id));
+      accum.maths.push({ slideNumber: slideNum, shapeId: id, blockId: block.blockId, math: block.math });
+      continue;
+    }
+    if (block.kind === 'svg' && block.svg) {
+      accum.svgWorkspace ??= createSvgTempWorkspace();
+      cmds.push(...buildSvgCommands(block, slidePath, id, accum.svgWorkspace.dir, accum.svgAssetCount++));
+      continue;
+    }
     cmds.push(buildBlockCommand(block, slidePath, id));
     const role = block.partRole ?? (block.kind === 'card' ? 'card' : undefined);
     const descr = formatSemanticDescr(role !== undefined ? { b: block.blockId, e: role } : { b: block.blockId });
@@ -243,6 +261,7 @@ async function compileSlidesInternal(
 
   const effectiveTemplate = options.templatePath ?? deck.templatePath;
   let existingSlidesToStrip = 0;
+  const accum: SlideCompileAccum = { charts: [], maths: [], svgAssetCount: 0 };
 
   try {
     if (effectiveTemplate) {
@@ -251,7 +270,7 @@ async function compileSlidesInternal(
       runOfficeCli(exe, ['create', outputPptxPath, '--force', '--locale', options.locale ?? DEFAULT_LOCALE, '--json']);
     }
 
-    const batchCommands: BatchCommand[] = [];
+    const batchCommands: OfficeCliBatchCommand[] = [];
     for (let i = existingSlidesToStrip; i >= 1; i -= 1) {
       batchCommands.push({ command: 'remove', path: `/slide[${i}]` });
     }
@@ -261,7 +280,7 @@ async function compileSlidesInternal(
       props: { slideWidth: pxToPt(deck.canvas.widthPx), slideHeight: pxToPt(deck.canvas.heightPx) },
     });
     for (let i = 0; i < slides.length; i += 1) {
-      batchCommands.push(...buildSlideCommands(slides[i], i + 1, Boolean(effectiveTemplate)));
+      batchCommands.push(...buildSlideCommands(slides[i], i + 1, Boolean(effectiveTemplate), accum));
     }
 
     const rawOut = runOfficeCli(exe, ['batch', outputPptxPath, '--json'], JSON.stringify(batchCommands));
@@ -270,19 +289,22 @@ async function compileSlidesInternal(
       throw new Error(`OfficeCLI batch failed: ${parsed.message ?? rawOut}`);
     }
 
+    if (accum.charts.length > 0 || accum.maths.length > 0) {
+      safeCloseResident(exe, outputPptxPath);
+      const zip = await JSZip.loadAsync(readFileSync(outputPptxPath));
+      const chartsMod = await embedNativeChartWorkbooksInZip(zip, accum.charts);
+      const mathsMod = await applyMathOmmlStylingInZip(zip, accum.maths);
+      if (chartsMod || mathsMod) {
+        writeFileSync(outputPptxPath, await zip.generateAsync({ type: 'nodebuffer', compression: 'DEFLATE' }));
+      }
+    }
+
     if (htmlTarget) {
-      runOfficeCli(exe, [
-        'view',
-        outputPptxPath,
-        'html',
-        '--page',
-        String(htmlTarget.slideNumber),
-        '-o',
-        resolve(htmlTarget.outputHtmlPath),
-      ]);
+      runOfficeCli(exe, ['view', outputPptxPath, 'html', '--page', String(htmlTarget.slideNumber), '-o', resolve(htmlTarget.outputHtmlPath)]);
     }
   } finally {
     safeCloseResident(exe, outputPptxPath);
+    accum.svgWorkspace?.cleanup();
   }
 
   return { pptxPath: outputPptxPath, elapsedMs: Math.round(performance.now() - t0) };

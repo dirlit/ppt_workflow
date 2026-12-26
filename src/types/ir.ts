@@ -1,35 +1,24 @@
 /**
- * M1 Core IR, Patch, Lint, Template, Render, and Workspace type contracts.
- * Shared single source of truth across core, sidecar, ooxml, and tests.
+ * Core IR, Patch, Lint, Template, Render, and Workspace type contracts (M1 + M2).
+ * Shared single source of truth across core, sidecar, ooxml, UI, and tests.
  */
 
 export const IR_SCHEMA_VERSION = '1.0' as const;
 export const PPTWF_DESCR_PREFIX = 'pptwf:' as const;
 
-export interface CanvasSize {
-  readonly widthPx: number;
-  readonly heightPx: number;
-}
-
+export interface CanvasSize { readonly widthPx: number; readonly heightPx: number; }
 export const DEFAULT_CANVAS_16_9: CanvasSize = { widthPx: 1280, heightPx: 720 };
 
 /** Axis-aligned bounding box (canvas px on BlockIR; 0..1 or EMU on BBoxEntry). */
-export interface BBox {
-  readonly x: number;
-  readonly y: number;
-  readonly w: number;
-  readonly h: number;
-}
+export interface BBox { readonly x: number; readonly y: number; readonly w: number; readonly h: number; }
 
-export interface SourceRef {
-  readonly uri: string;
-  readonly label?: string;
-  readonly page?: number;
-}
+export interface SourceRef { readonly uri: string; readonly label?: string; readonly page?: number; }
 
-export type BlockKind = 'text' | 'shape' | 'table' | 'card';
+export type BlockKind = 'text' | 'shape' | 'table' | 'card' | 'chart' | 'math' | 'svg';
 export type TextAlign = 'left' | 'center' | 'right';
 export type ShapePreset = 'rect' | 'roundRect' | 'ellipse' | 'line';
+export type ChartKind = 'bar' | 'line' | 'pie' | 'scatter';
+export type ChartMorphMode = 'native_progressive' | 'static_vector_morph';
 
 export interface TextContent {
   readonly value: string;
@@ -61,6 +50,37 @@ export interface TableContent {
   readonly fontPath?: string;
 }
 
+export interface ChartSeries {
+  readonly name: string;
+  readonly values: readonly number[];
+  readonly colorHex?: string;
+}
+
+export interface ChartContent {
+  readonly chartKind: ChartKind;
+  readonly title?: string;
+  readonly categories: readonly string[];
+  readonly series: readonly ChartSeries[];
+  readonly showLegend?: boolean;
+  readonly showDataLabels?: boolean;
+  readonly xAxisTitle?: string;
+  readonly yAxisTitle?: string;
+  /** Default: 'native_progressive' (keeps native editable OOXML chart + xlsx). */
+  readonly morphMode?: ChartMorphMode;
+}
+
+export interface MathContent {
+  readonly latex: string;
+  readonly displayMode?: boolean;
+  readonly fontSizePt?: number;
+  readonly colorHex?: string;
+}
+
+export interface SvgContent {
+  readonly svgXml: string;
+  readonly altText?: string;
+}
+
 export interface BlockIR {
   readonly blockId: string;
   readonly kind: BlockKind;
@@ -72,6 +92,9 @@ export interface BlockIR {
   readonly text?: TextContent;
   readonly shape?: ShapeContent;
   readonly table?: TableContent;
+  readonly chart?: ChartContent;
+  readonly math?: MathContent;
+  readonly svg?: SvgContent;
   readonly children?: readonly BlockIR[];
 }
 
@@ -121,42 +144,25 @@ export interface BlockPatchChanges {
   readonly text?: TextContent;
   readonly shape?: ShapeContent;
   readonly table?: TableContent;
+  readonly chart?: Partial<ChartContent>;
+  readonly math?: Partial<MathContent>;
+  readonly svg?: Partial<SvgContent>;
 }
 
-export interface SlideAddOp {
-  readonly op: 'slide_add';
-  readonly slide: SlideIR;
-  readonly index?: number;
+export interface SlidePatchChanges {
+  readonly title?: string | null;
+  readonly layoutName?: string | null;
+  readonly backgroundHex?: string | null;
+  readonly speakerNotes?: string | null;
 }
-export interface SlideDeleteOp {
-  readonly op: 'slide_delete';
-  readonly slideId: string;
-}
-export interface BlockAddOp {
-  readonly op: 'block_add';
-  readonly slideId: string;
-  readonly parentBlockId?: string;
-  readonly block: BlockIR;
-}
-export interface BlockModifyOp {
-  readonly op: 'block_patch';
-  readonly slideId: string;
-  readonly blockId: string;
-  readonly patch: BlockPatchChanges;
-}
-export interface BlockLockOp {
-  readonly op: 'block_lock';
-  readonly slideId: string;
-  readonly blockId: string;
-  readonly locked: boolean;
-}
-export interface MorphLinkOp {
-  readonly op: 'morph_link';
-  readonly slideId: string;
-  readonly blockId: string;
-  readonly morphId: string | null;
-  readonly partRole?: string;
-}
+
+export interface SlideAddOp { readonly op: 'slide_add'; readonly slide: SlideIR; readonly index?: number; }
+export interface SlideDeleteOp { readonly op: 'slide_delete'; readonly slideId: string; }
+export interface SlidePatchOp { readonly op: 'slide_patch'; readonly slideId: string; readonly patch: SlidePatchChanges; }
+export interface BlockAddOp { readonly op: 'block_add'; readonly slideId: string; readonly parentBlockId?: string; readonly block: BlockIR; }
+export interface BlockModifyOp { readonly op: 'block_patch'; readonly slideId: string; readonly blockId: string; readonly patch: BlockPatchChanges; }
+export interface BlockLockOp { readonly op: 'block_lock'; readonly slideId: string; readonly blockId: string; readonly locked: boolean; }
+export interface MorphLinkOp { readonly op: 'morph_link'; readonly slideId: string; readonly blockId: string; readonly morphId: string | null; readonly partRole?: string; }
 
 export type BlockPatchOp =
   | SlideAddOp
@@ -166,7 +172,7 @@ export type BlockPatchOp =
   | BlockLockOp
   | MorphLinkOp;
 
-export type DeckPatchOp = BlockPatchOp;
+export type DeckPatchOp = BlockPatchOp | SlidePatchOp;
 
 export interface PatchResult {
   readonly ok: boolean;

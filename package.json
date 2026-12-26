@@ -13,7 +13,8 @@
     "dev:ui": "vite",
     "build:ui": "vite build",
     "build:shell": "tsc --ignoreConfig shell/main.ts --target ES2023 --module NodeNext --moduleResolution NodeNext --outDir dist/shell --strict --skipLibCheck",
-    "start:app": "npm run build:ui && npm run build:shell && electron dist/shell/main.js",
+    "start:app": "npm run build:ui && npm run build:shell && node shell/launch.mjs",
+    "launch:app": "node shell/launch.mjs",
     "cli": "node src/cli/pptwf-cli.ts"
   },
   "dependencies": {

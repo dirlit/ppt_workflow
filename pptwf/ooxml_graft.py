@@ -1,0 +1,198 @@
+"""Slide SHA-256 fingerprinting, manual-lock detection, and RAW ZIP graft (Layer L2)."""
+
+from __future__ import annotations
+
+import hashlib
+import os
+import re
+import tempfile
+import zipfile
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Mapping
+
+try:
+    from lxml import etree as ET
+except ImportError:
+    import xml.etree.ElementTree as ET  # type: ignore[no-redef]
+
+from pptwf.errors import InvalidPptxError, ManualLockError
+from pptwf.models import DeckManifest, SlideEntry
+
+_NS_P = "http://schemas.openxmlformats.org/presentationml/2006/main"
+_NS_R = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+_NS_REL = "http://schemas.openxmlformats.org/package/2006/relationships"
+_SLIDE_PART_RE = re.compile(r"^ppt/slides/slide(\d+)\.xml$")
+
+
+def _ordered_slide_parts(zf: zipfile.ZipFile) -> list[tuple[int, str]]:
+    """Return (1-based presentation index, zip part path) in sldIdLst order."""
+    names = set(zf.namelist())
+    if "ppt/presentation.xml" in names and "ppt/_rels/presentation.xml.rels" in names:
+        pres = ET.fromstring(zf.read("ppt/presentation.xml"))
+        sld_ids = pres.findall(f".//{{{_NS_P}}}sldId")
+        if sld_ids:
+            rels = ET.fromstring(zf.read("ppt/_rels/presentation.xml.rels"))
+            rid_to_part = {
+                r.attrib["Id"]: (t if (t := r.attrib.get("Target", "").lstrip("/")).startswith("ppt/") else f"ppt/{t}")
+                for r in rels.findall(f"{{{_NS_REL}}}Relationship")
+                if "Id" in r.attrib
+            }
+            ordered = [
+                (pos, part)
+                for pos, el in enumerate(sld_ids, start=1)
+                if (part := rid_to_part.get(el.attrib.get(f"{{{_NS_R}}}id", ""))) in names
+            ]
+            if ordered:
+                return ordered
+    return sorted(
+        (int(m.group(1)), name)
+        for name in names
+        if (m := _SLIDE_PART_RE.match(name)) is not None
+    )
+
+
+@dataclass(frozen=True)
+class SlideFingerprint:
+    """Cryptographic hashes of a slide's full XML and its <p:timing> subtree."""
+
+    slide_index: int
+    slide_part: str
+    xml_sha256: str
+    timing_sha256: str
+
+
+def _sha256_bytes(payload: bytes) -> str:
+    return hashlib.sha256(payload).hexdigest()
+
+
+def extract_timing_bytes(slide_xml: bytes) -> bytes:
+    """Extract canonical serialized bytes of <p:timing> subtree, or empty bytes."""
+    try:
+        root = ET.fromstring(slide_xml)
+    except ET.ParseError as exc:
+        raise InvalidPptxError(f"Invalid slide XML: {exc}") from exc
+    timing = root.find(f"{{{_NS_P}}}timing")
+    if timing is None:
+        return b""
+    return ET.tostring(timing, encoding="utf-8")
+
+
+def fingerprint_pptx(pptx_path: Path) -> tuple[SlideFingerprint, ...]:
+    """Compute per-slide raw XML and <p:timing> SHA-256 fingerprints."""
+    if not pptx_path.is_file():
+        raise InvalidPptxError(f"PPTX not found: {pptx_path}")
+    results: list[SlideFingerprint] = []
+    try:
+        with zipfile.ZipFile(pptx_path, "r") as zf:
+            for idx, part in _ordered_slide_parts(zf):
+                raw = zf.read(part)
+                results.append(
+                    SlideFingerprint(
+                        slide_index=idx,
+                        slide_part=part,
+                        xml_sha256=_sha256_bytes(raw),
+                        timing_sha256=_sha256_bytes(extract_timing_bytes(raw)),
+                    )
+                )
+    except zipfile.BadZipFile as exc:
+        raise InvalidPptxError(f"Corrupt PPTX archive: {pptx_path}") from exc
+    return tuple(results)
+
+
+def detect_manual_locks(
+    pptx_path: Path,
+    manifest: DeckManifest,
+) -> DeckManifest:
+    """Promote any slide whose XML or timing hash drifted from manifest to manual-locked."""
+    live = {fp.slide_index: fp for fp in fingerprint_pptx(pptx_path)}
+    updated: list[SlideEntry] = []
+    for entry in manifest.slides:
+        fp = live.get(entry.slide_index)
+        if fp is None:
+            updated.append(entry)
+            continue
+        drifted = (
+            fp.xml_sha256 != entry.xml_sha256
+            or fp.timing_sha256 != entry.timing_sha256
+        )
+        owner = "manual-locked" if drifted else entry.motion_owner
+        updated.append(
+            SlideEntry(
+                slide_index=entry.slide_index,
+                slide_part=fp.slide_part,
+                motion_owner=owner,
+                xml_sha256=fp.xml_sha256,
+                timing_sha256=fp.timing_sha256,
+                layout_mode=entry.layout_mode,
+                notes=entry.notes,
+            )
+        )
+    return DeckManifest(
+        schema_version=manifest.schema_version,
+        stream=manifest.stream,
+        deck_id=manifest.deck_id,
+        slides=tuple(updated),
+    )
+
+
+def graft_slides_raw_zip(
+    target_pptx: Path,
+    replacements: Mapping[int, bytes],
+    *,
+    manifest: DeckManifest | None = None,
+    output_pptx: Path | None = None,
+) -> Path:
+    """Replace only requested slide XML payloads while copying all other ZIP entries verbatim."""
+    if not target_pptx.is_file():
+        raise InvalidPptxError(f"Target PPTX not found: {target_pptx}")
+    if manifest is not None:
+        _assert_not_manual_locked(target_pptx, manifest, replacements.keys())
+
+    with zipfile.ZipFile(target_pptx, "r") as zf:
+        idx_to_part = dict(_ordered_slide_parts(zf))
+    part_map = {idx_to_part.get(idx, f"ppt/slides/slide{idx}.xml"): xml for idx, xml in replacements.items()}
+    dest = output_pptx or target_pptx
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(dir=str(dest.parent), prefix=".graft_", suffix=".pptx")
+    os.close(fd)
+    tmp_path = Path(tmp_name)
+    try:
+        _rewrite_zip_preserving_raw(target_pptx, tmp_path, part_map)
+        os.replace(tmp_path, dest)
+    except BaseException:
+        if tmp_path.exists():
+            tmp_path.unlink()
+        raise
+    return dest
+
+
+def _assert_not_manual_locked(
+    pptx_path: Path,
+    manifest: DeckManifest,
+    target_indices: object,
+) -> None:
+    checked = detect_manual_locks(pptx_path, manifest)
+    locked = {s.slide_index for s in checked.slides if s.motion_owner == "manual-locked"}
+    for idx in target_indices:  # type: ignore[attr-defined]
+        if idx in locked:
+            raise ManualLockError(
+                f"Slide {idx} is manual-locked; AI overwrite refused to protect user edits"
+            )
+
+
+def _rewrite_zip_preserving_raw(
+    source_zip: Path,
+    dest_zip: Path,
+    part_overrides: Mapping[str, bytes],
+) -> None:
+    """Copy untouched ZIP entries verbatim and write replaced entries cleanly."""
+    with zipfile.ZipFile(source_zip, "r") as zin:
+        existing = set(zin.namelist())
+        missing = [p for p in part_overrides if p not in existing]
+        if missing:
+            raise InvalidPptxError(f"Slide parts not found in target deck: {missing}")
+        with zipfile.ZipFile(dest_zip, "w", compression=zipfile.ZIP_DEFLATED) as zout:
+            for info in zin.infolist():
+                payload = part_overrides.get(info.filename, zin.read(info.filename))
+                zout.writestr(info, payload)

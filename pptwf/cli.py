@@ -18,7 +18,7 @@ from pptwf.engine_officecli import OfficeCliEngine
 from pptwf.engine_pptmaster import PptMasterEngine, blend_ref_styles, write_style_blend_json
 from pptwf.errors import InvalidPptxError, PptwfError
 from pptwf.ooxml_graft import graft_slides_raw_zip
-from pptwf.paths import resolve_from_env_mapping
+from pptwf.paths import default_local_app_data, resolve_from_env_mapping
 from pptwf.pipeline import ingest_assets, run_four_stage_pipeline, sync_manifest_from_deck
 from pptwf.preflight import run_preflight
 from pptwf.visual_qa import run_visual_qa
@@ -181,7 +181,11 @@ def _cmd_qa(args: argparse.Namespace) -> int:
         "l3_videos": [str(p) for p in qa.l3_videos],
     }
     print(json.dumps(out, ensure_ascii=False, indent=2))
-    return 0 if qa.preflight.passed else 1
+    if not qa.preflight.passed:
+        return 1
+    if args.live and qa.live_status != "VERIFIED":
+        return 2
+    return 0
 
 
 def _cmd_reload(args: argparse.Namespace) -> int:
@@ -238,8 +242,7 @@ def _cmd_manim_slice(args: argparse.Namespace) -> int:
 
 
 def _cmd_setup(args: argparse.Namespace) -> int:
-    raw_local = os.environ.get("LOCALAPPDATA") or os.environ.get("XDG_DATA_HOME") or ""
-    local_app = args.local_app_data or (Path(raw_local) if raw_local.strip() else Path.home() / ".local" / "share")
+    local_app = args.local_app_data or default_local_app_data(os.environ)
     report = run_bootstrap(
         _REPO_ROOT,
         local_app_data=local_app,

@@ -1,4 +1,4 @@
-"""Allowlisted DI adapter for external OfficeCLI v1.0.167 (Layer L3)."""
+"""Allowlisted DI adapter for external OfficeCLI v1.0.169 (Layer L3)."""
 
 from __future__ import annotations
 
@@ -17,7 +17,7 @@ except ImportError:
 
 from pptwf.errors import EngineMissingError, PolicyViolationError, PptwfError
 from pptwf.models import DeckManifest, EnginePaths
-from pptwf.paths import load_sidecar_lock, verify_locked_binary
+from pptwf.paths import load_sidecar_lock, resolve_officecli_spec, verify_locked_binary
 
 RunnerFn = Callable[[Sequence[str], Path], subprocess.CompletedProcess[str]]
 _PROTECTED_OWNERS = frozenset({"effect-transplant", "manual-locked"})
@@ -56,10 +56,14 @@ class OfficeCliEngine:
         *,
         runner: RunnerFn | None = None,
         verify_sha256: bool = True,
+        platform_name: str | None = None,
+        machine: str | None = None,
     ) -> None:
         self._paths = paths
         self._runner = runner or _default_runner
         self._verify_sha256 = verify_sha256
+        self._platform_name = platform_name
+        self._machine = machine
         self._verified_key: tuple[Path, int, int] | None = None
 
     def _resolve_binary(self) -> Path:
@@ -71,9 +75,12 @@ class OfficeCliEngine:
             cache_key = (binary, st.st_mtime_ns, st.st_size)
             if self._verified_key != cache_key:
                 lock = load_sidecar_lock(self._paths.sidecar_lock)
-                expected = lock.get("sha256")
-                if isinstance(expected, str) and expected.strip():
-                    verify_locked_binary(binary, expected)
+                expected = resolve_officecli_spec(
+                    lock, platform_name=self._platform_name, machine=self._machine
+                ).get("sha256", "")
+                if not expected:
+                    raise EngineMissingError(f"No locked SHA-256 in sidecar.lock.json for {binary.name}")
+                verify_locked_binary(binary, expected)
                 self._verified_key = cache_key
         return binary
 

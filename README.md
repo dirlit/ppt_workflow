@@ -27,8 +27,9 @@ pptwf setup --with-effects
 pptwf setup --check-only
 ```
 
-- `pptwf setup --with-effects` 依据 `sidecar.lock.json` 自动下载并校验 `OfficeCLI` SHA-256、浅克隆 `hugohe3/ppt-master` 至外置引擎目录，并拉取 `HY-hue113/ppt-effects` 的 `effects/` 配方目录（自动移除其顶层 `SKILL.md` 以防污染 Agent 上下文）。
-- `pptwf setup --check-only` 为纯只读环境体检，输出结构化 JSON 诊断（非 Windows 平台明确提示 `NON_WINDOWS_OFFLINE_ONLY`）。
+- `pptwf setup --with-effects` 依据 `sidecar.lock.json` 按当前 OS/CPU 架构自动下载并校验 `OfficeCLI` SHA-256（Linux/macOS 自动赋执行权限）、按锁版本浅克隆 `hugohe3/ppt-master` 至外置引擎目录，并拉取 `HY-hue113/ppt-effects` 的 `effects/` 配方目录（刻意移除副本顶层 `SKILL.md` 以防污染 Agent 上下文）。
+- `pptwf setup --check-only` 为纯只读环境体检，输出结构化 JSON 诊断（非 Windows 平台明确提示 `NON_WINDOWS_OFFLINE_ONLY`；`pptwf qa --live` 在非 Windows 上返回退出码 `2` 以避免 CI 假绿）。
+- **环境建议**：推荐在独立虚拟环境（`venv` / `conda`）中执行 `pip install -e .`，避免与宿主科研环境的依赖版本互相影响；仓库中的 `verify.mjs` 仅为开发测试调度垫片，运行 `pptwf` 无需 Node.js（也可直接跑 `python -m unittest discover -s tests`）。
 
 ## 挂接 AI Agent（Claude Code / Codex / Cursor / Antigravity 及各类本地 Agent）
 

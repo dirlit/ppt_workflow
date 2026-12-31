@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import importlib.util
-import platform
 import shutil
 import subprocess
 import sys
@@ -14,7 +13,7 @@ from typing import Callable, Sequence
 
 from pptwf.errors import EngineMissingError
 from pptwf.models import EnginePaths
-from pptwf.paths import load_sidecar_lock, resolve_engine_paths, verify_locked_binary
+from pptwf.paths import load_sidecar_lock, resolve_engine_paths, resolve_officecli_spec, verify_locked_binary
 
 DownloaderFn = Callable[[str, Path], None]
 GitRunnerFn = Callable[[Sequence[str], Path], subprocess.CompletedProcess[str]]
@@ -23,11 +22,6 @@ WhichFn = Callable[[str], str | None]
 
 _PPT_MASTER_REPO = "https://github.com/hugohe3/ppt-master.git"
 _PPT_EFFECTS_REPO = "https://github.com/HY-hue113/ppt-effects.git"
-_PLATFORM_ASSET_MAP: dict[str, str] = {
-    "win32": "officecli-win-x64.exe",
-    "darwin": "officecli-mac-arm64",
-    "linux": "officecli-linux-x64",
-}
 
 
 @dataclass(frozen=True)
@@ -66,28 +60,23 @@ def _default_com_probe() -> tuple[bool, str]:
         return False, f"PowerPoint.Application not registered: {exc}"
 
 
-def _resolve_officecli_url(lock_data: dict[str, object], platform_name: str) -> tuple[str, str]:
-    version = str(lock_data.get("version") or "v1.0.169")
-    repo = str(lock_data.get("repo") or "iOfficeAI/OfficeCLI")
-    if platform_name == "win32":
-        url = str(lock_data.get("downloadUrl") or "")
-        sha = str(lock_data.get("sha256") or "")
-        return url, sha
-    if platform_name == "darwin":
-        arch = "arm64" if platform.machine().lower() in {"arm64", "aarch64"} else "x64"
-        return f"https://github.com/{repo}/releases/download/{version}/officecli-mac-{arch}", ""
-    asset = _PLATFORM_ASSET_MAP.get(platform_name, "officecli-linux-x64")
-    return f"https://github.com/{repo}/releases/download/{version}/{asset}", ""
+def _resolve_officecli_url(
+    lock_data: dict[str, object], platform_name: str, machine: str | None = None
+) -> tuple[str, str]:
+    spec = resolve_officecli_spec(lock_data, platform_name=platform_name, machine=machine)
+    return spec["downloadUrl"], spec["sha256"]
 
 
-def _check_officecli(paths: EnginePaths, lock_data: dict[str, object], platform_name: str) -> dict[str, object]:
+def _check_officecli(
+    paths: EnginePaths, lock_data: dict[str, object], platform_name: str, machine: str | None = None
+) -> dict[str, object]:
     target = paths.officecli_bin
     version = str(lock_data.get("version") or "")
     if target is None or not target.is_file():
         return {"path": str(target) if target else None, "exists": False, "sha256_ok": False, "version": version, "status": "MISSING"}
-    expected_sha = str(lock_data.get("sha256") or "") if platform_name == "win32" else ""
+    expected_sha = resolve_officecli_spec(lock_data, platform_name=platform_name, machine=machine).get("sha256", "")
     if not expected_sha:
-        return {"path": str(target), "exists": True, "sha256_ok": True, "version": version, "status": "OK"}
+        return {"path": str(target), "exists": True, "sha256_ok": False, "version": version, "status": "UNVERIFIED_SHA256"}
     try:
         verify_locked_binary(target, expected_sha)
         return {"path": str(target), "exists": True, "sha256_ok": True, "version": version, "status": "OK"}
@@ -100,14 +89,15 @@ def _install_officecli(
     lock_data: dict[str, object],
     platform_name: str,
     downloader: DownloaderFn,
+    machine: str | None = None,
 ) -> str | None:
     target = paths.officecli_bin
     if target is None:
         raise EngineMissingError("Cannot resolve OfficeCLI destination path without local_app_data")
-    status = _check_officecli(paths, lock_data, platform_name)
+    status = _check_officecli(paths, lock_data, platform_name, machine)
     if status["status"] == "OK":
         return None
-    url, expected_sha = _resolve_officecli_url(lock_data, platform_name)
+    url, expected_sha = _resolve_officecli_url(lock_data, platform_name, machine)
     if not url:
         raise EngineMissingError("Missing downloadUrl in sidecar.lock.json")
     target.parent.mkdir(parents=True, exist_ok=True)
@@ -117,6 +107,8 @@ def _install_officecli(
         if expected_sha:
             verify_locked_binary(tmp_path, expected_sha)
         tmp_path.replace(target)
+        if platform_name != "win32":
+            target.chmod(0o755)
     except Exception:
         tmp_path.unlink(missing_ok=True)
         raise
@@ -180,10 +172,17 @@ def _read_ppt_master_ref(lock_data: dict[str, object]) -> str:
 
 
 def _run_install_steps(
-    paths: EnginePaths, lock_data: dict[str, object], *, platform_name: str, with_effects: bool, downloader: DownloaderFn, git_runner: GitRunnerFn
+    paths: EnginePaths,
+    lock_data: dict[str, object],
+    *,
+    platform_name: str,
+    machine: str | None,
+    with_effects: bool,
+    downloader: DownloaderFn,
+    git_runner: GitRunnerFn,
 ) -> list[str]:
     actions: list[str] = []
-    cli_action = _install_officecli(paths, lock_data, platform_name, downloader)
+    cli_action = _install_officecli(paths, lock_data, platform_name, downloader, machine)
     if cli_action:
         actions.append(cli_action)
     if paths.ppt_master_dir is not None and not paths.ppt_master_dir.is_dir():
@@ -208,16 +207,17 @@ def run_bootstrap(
     com_probe: ComProbeFn | None = None,
     which_fn: WhichFn | None = None,
     platform_name: str | None = None,
+    machine: str | None = None,
 ) -> BootstrapReport:
     """Inspect or install external pptwf engines using pure DI."""
     plat = platform_name or sys.platform
-    paths = resolve_engine_paths(repo_root, local_app_data=local_app_data)
+    paths = resolve_engine_paths(repo_root, local_app_data=local_app_data, platform_name=plat, machine=machine)
     lock_data = load_sidecar_lock(paths.sidecar_lock) if paths.sidecar_lock else {}
     actions = (
         []
         if check_only
         else _run_install_steps(
-            paths, lock_data, platform_name=plat, with_effects=with_effects,
+            paths, lock_data, platform_name=plat, machine=machine, with_effects=with_effects,
             downloader=downloader or _default_downloader, git_runner=git_runner or _default_git_runner,
         )
     )
@@ -227,7 +227,7 @@ def run_bootstrap(
     return BootstrapReport(
         platform=plat,
         check_only=check_only,
-        officecli=_check_officecli(paths, lock_data, plat),
+        officecli=_check_officecli(paths, lock_data, plat, machine),
         ppt_master={"path": str(paths.ppt_master_dir) if paths.ppt_master_dir else None, "exists": pm_ok, "status": "OK" if pm_ok else "MISSING"},
         ppt_effects={
             "path": str(ef_dir) if ef_dir else None, "exists": ef_ok,

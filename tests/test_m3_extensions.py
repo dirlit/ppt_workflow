@@ -192,13 +192,20 @@ class TestM3Extensions(unittest.TestCase):
 
             def fake_manim(cmd: object, cwd: Path) -> subprocess.CompletedProcess[str]:
                 seen_cmds.append(tuple(cmd))  # type: ignore[arg-type]
+                vid = out_live / "videos" / "theme_slice_scene" / "480p15" / "ThemeScene.mp4"
+                vid.parent.mkdir(parents=True, exist_ok=True)
+                vid.write_bytes(b"FAKE_MP4")
                 return subprocess.CompletedProcess(list(cmd), 0, stdout="rendered", stderr="")  # type: ignore[arg-type]
 
             eng_live = ManimEngine(which_fn=lambda b: f"/usr/bin/{b}", runner=fake_manim)
             res_live = eng_live.render_or_fallback("#102030", 2, out_live)
             self.assertEqual(res_live.mode, "manim_video")
             self.assertIsNotNone(res_live.video_path)
-            self.assertIn("#102030", seen_cmds[0])
+            assert res_live.video_path is not None
+            self.assertTrue(res_live.video_path.is_file())
+            self.assertIn("-c", seen_cmds[0])
+            self.assertNotIn("--background_color", seen_cmds[0])
+            self.assertIn("background_color = #102030", (out_live / "manim.cfg").read_text(encoding="utf-8"))
 
     def test_cli_style_clone_and_manim_slice(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

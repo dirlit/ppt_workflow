@@ -59,21 +59,42 @@ def _write_theme_stub_script(out_dir: Path, bg_hex: str, scene_name: str, steps:
     return script
 
 
+def _write_manim_cfg(out_dir: Path, norm_bg: str) -> Path:
+    cfg_path = out_dir / "manim.cfg"
+    cfg_path.write_text(f"[CLI]\nbackground_color = {norm_bg}\n", encoding="utf-8")
+    return cfg_path
+
+
 def _build_manim_cmd(
-    manim_bin: str, norm_bg: str, out_dir: Path, output_mp4: Path, src_script: Path, scene_name: str
+    manim_bin: str, cfg_path: Path, out_dir: Path, output_name: str, src_script: Path, scene_name: str
 ) -> tuple[str, ...]:
     return (
         manim_bin,
         "-ql",
-        "--background_color",
-        norm_bg,
+        "-c",
+        str(cfg_path),
         "--media_dir",
         str(out_dir),
         "-o",
-        str(output_mp4),
+        output_name,
         str(src_script),
         scene_name,
     )
+
+
+def _locate_rendered_mp4(out_dir: Path, output_name: str) -> Path:
+    videos_dir = out_dir / "videos"
+    matches = sorted(
+        (p for p in (videos_dir.rglob(output_name) if videos_dir.is_dir() else ()) if p.is_file()),
+        key=lambda p: p.stat().st_mtime_ns,
+        reverse=True,
+    )
+    if matches:
+        return matches[0]
+    direct = out_dir / output_name
+    if direct.is_file():
+        return direct
+    raise PptwfError(f"Manim exited 0 but no rendered {output_name} found under {out_dir}", code="MANIM_NO_OUTPUT")
 
 
 class ManimEngine:
@@ -120,16 +141,18 @@ class ManimEngine:
             return self._fallback_to_morph(norm_bg, steps, out_dir, reason)
 
         src_script = script_path or _write_theme_stub_script(out_dir, norm_bg, scene_name, steps)
-        output_mp4 = out_dir / f"{scene_name}.mp4"
-        cmd = _build_manim_cmd(str(self._which("manim")), norm_bg, out_dir, output_mp4, src_script, scene_name)
+        cfg_path = _write_manim_cfg(out_dir, norm_bg)
+        output_name = f"{scene_name}.mp4"
+        cmd = _build_manim_cmd(str(self._which("manim")), cfg_path, out_dir, output_name, src_script, scene_name)
         proc = self._runner(cmd, out_dir)
         if proc.returncode != 0:
             detail = proc.stderr.strip() or proc.stdout.strip()
             raise PptwfError(f"Manim render failed ({proc.returncode}): {detail}", code="MANIM_FAILED")
+        rendered = _locate_rendered_mp4(out_dir, output_name)
         return ManimSliceResult(
             mode="manim_video",
             bg_hex=norm_bg,
-            video_path=output_mp4,
+            video_path=rendered,
             morph_steps=(),
             fallback_reason="",
         )

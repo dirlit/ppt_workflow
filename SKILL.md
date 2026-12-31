@@ -7,7 +7,8 @@ description: Native PowerPoint + open-source motion arsenal workflow (pure Pytho
 唯一真源：`workspaces/{research,competition,template}/decks/<id>/deck.pptx` + `deck.manifest.json`。
 禁止引入 Node/TS、自研画布、假 `DeckIR` 或常驻 PPT MCP；禁止修改外置 `ppt-master` 源码或注册其 `SKILL.md`。
 
-## 严格单向 4-Stage 合流与 10 条 CLI 命令
+## 严格单向 4-Stage 合流与 11 条 CLI 命令
+- `pptwf setup [--check-only] [--with-effects]`：一键安装并 SHA-256 验签外置引擎，或执行只读环境体检。
 - `python -m pptwf ingest <files...>`：盘点素材；无摄影图纯论文静默路由至纯矢量动效（`016` 扫光 / `008` / `021`）。
 - `python -m pptwf build --workspaces-root <dir> --stream <kind> --deck-id <id> [--svg-dir ...] [--hero-slides ...] [--live-reload N]`：在 `staging/deck.next.pptx` 执行单向 4-Stage（Stage 1 `ppt-master v8.2` → Stage 2 `lxml` 整页移植 → Stage 3 `OfficeCLI v1.0.169` `.glb` 3D `!!wf3d_<id>` / `Slide Zoom` / `chartBuild=series` / 转场 → Stage 4 L1/L2/L3 真机验收与原子热重载）。
 - `python -m pptwf graft`：RAW ZIP 字节级单页嫁接，自动保护 `manual-locked` 手改页。

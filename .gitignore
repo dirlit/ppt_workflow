@@ -1,7 +1,13 @@
 __pycache__/
 *.py[cod]
 .pytest_cache/
+workspaces/
 workspaces/*/decks/*/.qa/
+recipes/
+*.egg-info/
+build/
+.venv/
+venv/
 .tmp/
 *.log
 .DS_Store

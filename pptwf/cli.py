@@ -10,6 +10,7 @@ from dataclasses import asdict
 from pathlib import Path
 from typing import Sequence
 
+from pptwf.bootstrap import report_to_dict, run_bootstrap
 from pptwf.com_bridge import PowerPointComBridge
 from pptwf.distiller import distill_effect_recipe
 from pptwf.engine_manim import ManimEngine
@@ -65,6 +66,11 @@ def _register_extra_subparsers(sub: argparse._SubParsersAction[argparse.Argument
     p_mn.add_argument("--steps", type=int, required=True)
     p_mn.add_argument("--script", type=Path, default=None)
     p_mn.add_argument("--out-dir", type=Path, required=True)
+
+    p_set = sub.add_parser("setup", help="Install/verify external engines or run read-only health check")
+    p_set.add_argument("--check-only", action="store_true")
+    p_set.add_argument("--with-effects", action="store_true")
+    p_set.add_argument("--local-app-data", type=Path, default=None)
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -231,12 +237,26 @@ def _cmd_manim_slice(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_setup(args: argparse.Namespace) -> int:
+    raw_local = os.environ.get("LOCALAPPDATA") or os.environ.get("XDG_DATA_HOME") or ""
+    local_app = args.local_app_data or (Path(raw_local) if raw_local.strip() else Path.home() / ".local" / "share")
+    report = run_bootstrap(
+        _REPO_ROOT,
+        local_app_data=local_app,
+        check_only=args.check_only,
+        with_effects=args.with_effects,
+    )
+    print(json.dumps(report_to_dict(report), ensure_ascii=False, indent=2))
+    return 0
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     """Run pptwf CLI and return process exit code."""
     parser = _build_parser()
     args = parser.parse_args(list(argv) if argv is not None else None)
     try:
         dispatch = {
+            "setup": lambda: _cmd_setup(args),
             "ingest": lambda: _cmd_ingest(args.files),
             "preflight": lambda: _cmd_preflight(args.pptx, args.max_seconds, args.with_officecli),
             "build": lambda: _cmd_build(args),

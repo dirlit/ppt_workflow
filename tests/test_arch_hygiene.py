@@ -27,6 +27,7 @@ LAYER_MAP: dict[str, int] = {
     "com_bridge": 3,
     "visual_qa": 4,
     "distiller": 4,
+    "bootstrap": 4,
     "pipeline": 4,
     "cli": 5,
     "__main__": 6,

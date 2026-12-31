@@ -70,6 +70,7 @@ def _register_extra_subparsers(sub: argparse._SubParsersAction[argparse.Argument
     p_set = sub.add_parser("setup", help="Install/verify external engines or run read-only health check")
     p_set.add_argument("--check-only", action="store_true")
     p_set.add_argument("--with-effects", action="store_true")
+    p_set.add_argument("--refresh", action="store_true", help="Force re-export of pinned ppt-effects recipes")
     p_set.add_argument("--local-app-data", type=Path, default=None)
 
 
@@ -259,6 +260,7 @@ def _cmd_setup(args: argparse.Namespace) -> int:
         local_app_data=local_app,
         check_only=args.check_only,
         with_effects=args.with_effects,
+        refresh=args.refresh,
     )
     print(json.dumps(report_to_dict(report), ensure_ascii=False, indent=2))
     return 0

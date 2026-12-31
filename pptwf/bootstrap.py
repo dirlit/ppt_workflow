@@ -171,6 +171,24 @@ def _run_git_step(cmd: Sequence[str], cwd: Path, git_runner: GitRunnerFn, label:
         raise EngineMissingError(f"Git step failed for {label}: {detail}")
 
 
+def _effects_needs_export(dest: Path, commit: str, *, refresh: bool) -> bool:
+    if refresh or not dest.is_dir():
+        return True
+    if not commit:
+        return False
+    marker = dest / ".pinned_commit"
+    return (not marker.is_file()) or marker.read_text(encoding="utf-8").strip() != commit
+
+
+def _clean_legacy_effects_artifacts(dest: Path) -> None:
+    legacy_skill = dest / "SKILL.md"
+    if legacy_skill.is_file():
+        legacy_skill.unlink()
+    legacy_git = dest / ".git"
+    if legacy_git.is_dir():
+        shutil.rmtree(legacy_git, ignore_errors=True)
+
+
 def _export_effects_recipes(dest: Path, git_runner: GitRunnerFn, commit: str) -> None:
     """Export only effects/ from ppt-effects at pinned commit (no dirty .git, no upstream SKILL.md)."""
     with tempfile.TemporaryDirectory(prefix="pptwf_effects_", ignore_cleanup_errors=True) as tmp:
@@ -186,7 +204,11 @@ def _export_effects_recipes(dest: Path, git_runner: GitRunnerFn, commit: str) ->
         if not src_effects.is_dir():
             raise EngineMissingError(f"Cloned ppt-effects missing effects/ directory: {stage_repo}")
         dest.mkdir(parents=True, exist_ok=True)
-        shutil.copytree(src_effects, dest / "effects", dirs_exist_ok=True)
+        target_effects = dest / "effects"
+        if target_effects.is_dir():
+            shutil.rmtree(target_effects)
+        shutil.copytree(src_effects, target_effects)
+        _clean_legacy_effects_artifacts(dest)
         if commit:
             (dest / ".pinned_commit").write_text(commit + "\n", encoding="utf-8")
 
@@ -198,6 +220,7 @@ def _run_install_steps(
     platform_name: str,
     machine: str | None,
     with_effects: bool,
+    refresh: bool,
     downloader: DownloaderFn,
     git_runner: GitRunnerFn,
 ) -> list[str]:
@@ -208,8 +231,9 @@ def _run_install_steps(
     if paths.ppt_master_dir is not None and not paths.ppt_master_dir.is_dir():
         _clone_repo(_PPT_MASTER_REPO, paths.ppt_master_dir, git_runner, "ppt-master", ref=_read_engine_field(lock_data, "pptMaster", "version"))
         actions.append("cloned_ppt_master")
-    if with_effects and paths.ppt_effects_dir is not None and not paths.ppt_effects_dir.is_dir():
-        _export_effects_recipes(paths.ppt_effects_dir, git_runner, _read_engine_field(lock_data, "pptEffects", "commit"))
+    ef_commit = _read_engine_field(lock_data, "pptEffects", "commit")
+    if with_effects and paths.ppt_effects_dir is not None and _effects_needs_export(paths.ppt_effects_dir, ef_commit, refresh=refresh):
+        _export_effects_recipes(paths.ppt_effects_dir, git_runner, ef_commit)
         actions.append("exported_ppt_effects")
     return actions
 
@@ -220,6 +244,7 @@ def run_bootstrap(
     local_app_data: Path,
     check_only: bool = False,
     with_effects: bool = False,
+    refresh: bool = False,
     downloader: DownloaderFn | None = None,
     git_runner: GitRunnerFn | None = None,
     com_probe: ComProbeFn | None = None,
@@ -236,7 +261,7 @@ def run_bootstrap(
         if check_only
         else _run_install_steps(
             paths, lock_data, platform_name=plat, machine=machine, with_effects=with_effects,
-            downloader=downloader or _default_downloader, git_runner=git_runner or _default_git_runner,
+            refresh=refresh, downloader=downloader or _default_downloader, git_runner=git_runner or _default_git_runner,
         )
     )
     pm_ok = bool(paths.ppt_master_dir and paths.ppt_master_dir.is_dir())

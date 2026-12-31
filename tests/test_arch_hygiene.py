@@ -22,6 +22,8 @@ LAYER_MAP: dict[str, int] = {
     "effect_transplant": 2,
     "engine_pptmaster": 3,
     "engine_officecli": 3,
+    "engine_smartart": 3,
+    "engine_manim": 3,
     "com_bridge": 3,
     "visual_qa": 4,
     "distiller": 4,

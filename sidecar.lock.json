@@ -16,5 +16,15 @@
       "modifySourceAllowed": false,
       "registerSkillAllowed": false
     }
+  },
+  "optionalSidecars": {
+    "powerpointcli": {
+      "repo": "sbroenne/mcp-server-powerpoint",
+      "cliOnly": true,
+      "registerMcpAllowed": false,
+      "required": false,
+      "localRelativePath": "ppt_workflow\\sidecar\\powerpointcli\\powerpointcli.exe",
+      "sha256": ""
+    }
   }
 }

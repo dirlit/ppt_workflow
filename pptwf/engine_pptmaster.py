@@ -2,17 +2,27 @@
 
 from __future__ import annotations
 
+import json
 import subprocess
+import zipfile
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Sequence
 
-from pptwf.errors import EngineMissingError, PptwfError
-from pptwf.models import EnginePaths
+try:
+    from lxml import etree as ET
+except ImportError:
+    import xml.etree.ElementTree as ET  # type: ignore[no-redef]
+
+from pptwf.errors import EngineMissingError, InvalidPptxError, PptwfError
+from pptwf.models import EnginePaths, MultiRefStylePlan, RefStyleProfile
 
 RunnerFn = Callable[[Sequence[str], Path], subprocess.CompletedProcess[str]]
 
 _SCRIPTS_ROOT = Path("skills") / "ppt-master" / "scripts"
+_NS_A = "http://schemas.openxmlformats.org/drawingml/2006/main"
+_NS_P = "http://schemas.openxmlformats.org/presentationml/2006/main"
+_PALETTE_SLOTS = ("dk1", "lt1", "dk2", "lt2", "accent1", "accent2", "accent3", "accent4", "accent5", "accent6")
 
 
 @dataclass(frozen=True)
@@ -132,3 +142,146 @@ class PptMasterEngine:
     def validate_opc(self, pptx_path: Path) -> PptMasterResult:
         """Run ppt-master OPC package structural validation."""
         return self._run_tool("pptx_opc_validation.py", [str(pptx_path)], output_path=pptx_path)
+
+    def apply_style_blend(self, plan: MultiRefStylePlan, project_dir: Path, output_pptx: Path) -> PptMasterResult:
+        """Serialize MultiRefStylePlan to style_blend.json and invoke ppt-master compile."""
+        project_dir.mkdir(parents=True, exist_ok=True)
+        write_style_blend_json(plan, project_dir / "style_blend.json")
+        return self.svg_to_pptx(project_dir, output_pptx)
+
+
+def _extract_color_hex(slot_el: ET.Element | None) -> str:
+    if slot_el is None:
+        return ""
+    srgb = slot_el.find(f"{{{_NS_A}}}srgbClr")
+    if srgb is not None and srgb.attrib.get("val"):
+        return f"#{srgb.attrib['val'].upper()}"
+    sys_clr = slot_el.find(f"{{{_NS_A}}}sysClr")
+    if sys_clr is not None and sys_clr.attrib.get("lastClr"):
+        return f"#{sys_clr.attrib['lastClr'].upper()}"
+    return ""
+
+
+def _extract_font_face(group_el: ET.Element | None) -> str:
+    if group_el is None:
+        return ""
+    for tag in (f"{{{_NS_A}}}ea", f"{{{_NS_A}}}latin"):
+        node = group_el.find(tag)
+        if node is not None and node.attrib.get("typeface"):
+            return node.attrib["typeface"]
+    return ""
+
+
+def _parse_theme_xml(xml_bytes: bytes) -> tuple[tuple[tuple[str, str], ...], str, str]:
+    t_root = ET.fromstring(xml_bytes)
+    palette: list[tuple[str, str]] = []
+    clr = t_root.find(f".//{{{_NS_A}}}clrScheme")
+    if clr is not None:
+        for slot in _PALETTE_SLOTS:
+            val = _extract_color_hex(clr.find(f"{{{_NS_A}}}{slot}"))
+            if val:
+                palette.append((slot, val))
+    f_scheme = t_root.find(f".//{{{_NS_A}}}fontScheme")
+    major = _extract_font_face(f_scheme.find(f"{{{_NS_A}}}majorFont")) if f_scheme is not None else ""
+    minor = _extract_font_face(f_scheme.find(f"{{{_NS_A}}}minorFont")) if f_scheme is not None else ""
+    return tuple(palette), major, minor
+
+
+def _parse_slide_size(xml_bytes: bytes) -> tuple[int, int]:
+    p_root = ET.fromstring(xml_bytes)
+    sz = p_root.find(f"{{{_NS_P}}}sldSz")
+    if sz is None:
+        return (12192000, 6858000)
+    return (int(sz.attrib.get("cx", "12192000")), int(sz.attrib.get("cy", "6858000")))
+
+
+def _parse_layout_names(zf: zipfile.ZipFile, names: set[str]) -> tuple[str, ...]:
+    out: list[str] = []
+    for name in sorted(n for n in names if n.startswith("ppt/slideLayouts/slideLayout") and n.endswith(".xml")):
+        l_root = ET.fromstring(zf.read(name))
+        csld = l_root.find(f"{{{_NS_P}}}cSld")
+        label = csld.attrib.get("name", "") if csld is not None else ""
+        out.append(label or Path(name).stem)
+    return tuple(out)
+
+
+def extract_ref_style(pptx_path: Path) -> RefStyleProfile:
+    """Extract palette, major/minor fonts, slide size, and layout names from a .pptx."""
+    if not pptx_path.is_file():
+        raise InvalidPptxError(f"Reference PPTX not found: {pptx_path}")
+    palette: tuple[tuple[str, str], ...] = ()
+    major_font, minor_font, slide_size = "", "", (12192000, 6858000)
+    with zipfile.ZipFile(pptx_path, "r") as zf:
+        names = set(zf.namelist())
+        if "ppt/theme/theme1.xml" in names:
+            palette, major_font, minor_font = _parse_theme_xml(zf.read("ppt/theme/theme1.xml"))
+        if "ppt/presentation.xml" in names:
+            slide_size = _parse_slide_size(zf.read("ppt/presentation.xml"))
+        layouts = _parse_layout_names(zf, names)
+    return RefStyleProfile(pptx_path, palette, major_font, minor_font, slide_size, layouts)
+
+
+def _merge_palette(profiles: list[RefStyleProfile], conflicts: list[str]) -> tuple[tuple[str, str], ...]:
+    merged: dict[str, str] = {}
+    owners: dict[str, str] = {}
+    for idx, prof in enumerate(profiles):
+        for slot, color in prof.palette:
+            if slot not in merged:
+                merged[slot] = color
+                owners[slot] = prof.source_pptx.name
+                continue
+            if merged[slot] != color:
+                conflicts.append(
+                    f"palette.{slot}: kept {merged[slot]} from {owners[slot]}, "
+                    f"skipped {color} from {prof.source_pptx.name} (ref#{idx + 1})"
+                )
+    return tuple(merged.items())
+
+
+def _merge_font(current: str, candidate: str, field: str, source_name: str, ref_num: int, conflicts: list[str]) -> str:
+    if not candidate:
+        return current
+    if not current:
+        return candidate
+    if candidate != current:
+        conflicts.append(f"{field}: kept {current}, skipped {candidate} from {source_name} (ref#{ref_num})")
+    return current
+
+
+def blend_ref_styles(ref_paths: Sequence[Path], *, weights: Sequence[float] | None = None) -> MultiRefStylePlan:
+    """Blend 1..N reference .pptx styles (primary wins, secondaries fill gaps, log conflicts)."""
+    if not ref_paths:
+        raise InvalidPptxError("At least one reference .pptx is required")
+    ordered_paths = list(ref_paths)
+    if weights is not None:
+        if len(weights) != len(ref_paths):
+            raise ValueError("weights length must match ref_paths length")
+        ordered_paths = [p for _, p in sorted(zip(weights, ref_paths), key=lambda pair: pair[0], reverse=True)]
+    profiles = [extract_ref_style(p) for p in ordered_paths]
+    conflicts: list[str] = []
+    palette = _merge_palette(profiles, conflicts)
+    major, minor, size = profiles[0].major_font, profiles[0].minor_font, profiles[0].slide_size_emu
+    layouts = list(dict.fromkeys(profiles[0].layout_names))
+    for idx, prof in enumerate(profiles[1:], start=2):
+        major = _merge_font(major, prof.major_font, "major_font", prof.source_pptx.name, idx, conflicts)
+        minor = _merge_font(minor, prof.minor_font, "minor_font", prof.source_pptx.name, idx, conflicts)
+        if prof.slide_size_emu != size:
+            conflicts.append(f"slide_size_emu: kept {size}, skipped {prof.slide_size_emu} from {prof.source_pptx.name} (ref#{idx})")
+        layouts.extend(name for name in prof.layout_names if name not in layouts)
+    return MultiRefStylePlan(tuple(ordered_paths), palette, major, minor, size, tuple(layouts), tuple(conflicts))
+
+
+def write_style_blend_json(plan: MultiRefStylePlan, out_json: Path) -> Path:
+    """Serialize MultiRefStylePlan to a JSON artifact for ppt-master consumption."""
+    out_json.parent.mkdir(parents=True, exist_ok=True)
+    payload = {
+        "sources": [str(p) for p in plan.sources],
+        "palette": dict(plan.palette),
+        "major_font": plan.major_font,
+        "minor_font": plan.minor_font,
+        "slide_size_emu": list(plan.slide_size_emu),
+        "layout_names": list(plan.layout_names),
+        "conflicts": list(plan.conflicts),
+    }
+    out_json.write_text(json.dumps(payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    return out_json

@@ -48,6 +48,17 @@ def verify_locked_binary(binary_path: Path, expected_sha256: str) -> str:
     return actual
 
 
+def _resolve_lock_relpath(lock_data: dict[str, object], local_app_data: Path, *keys: str) -> Path | None:
+    cur: object = lock_data
+    for key in keys:
+        if not isinstance(cur, dict):
+            return None
+        cur = cur.get(key)
+    if isinstance(cur, str) and cur.strip():
+        return local_app_data.resolve() / Path(cur.replace("\\", "/"))
+    return None
+
+
 def resolve_engine_paths(
     repo_root: Path,
     *,
@@ -56,27 +67,27 @@ def resolve_engine_paths(
     officecli_bin: Path | None = None,
     ppt_master_dir: Path | None = None,
     ppt_effects_dir: Path | None = None,
+    powerpointcli_bin: Path | None = None,
 ) -> EnginePaths:
     """Resolve workspace and external engine paths purely via injected arguments."""
     root = repo_root.resolve()
     ws_root = (workspaces_root or (root / "workspaces")).resolve()
     lock_path = root / "sidecar.lock.json"
+    lock_data = load_sidecar_lock(lock_path) if lock_path.is_file() else {}
 
     resolved_cli = officecli_bin
     resolved_master = ppt_master_dir
     resolved_effects = ppt_effects_dir
+    resolved_ppcli = powerpointcli_bin
 
     if local_app_data is not None:
         base = local_app_data.resolve() / "ppt_workflow"
-        if resolved_cli is None and lock_path.is_file():
-            lock_data = load_sidecar_lock(lock_path)
-            rel = lock_data.get("localRelativePath")
-            if isinstance(rel, str) and rel.strip():
-                resolved_cli = local_app_data.resolve() / Path(rel.replace("\\", "/"))
-        if resolved_master is None:
-            resolved_master = base / "engines" / "ppt-master"
-        if resolved_effects is None:
-            resolved_effects = base / "assets" / "ppt-effects"
+        resolved_cli = resolved_cli or _resolve_lock_relpath(lock_data, local_app_data, "localRelativePath")
+        resolved_ppcli = resolved_ppcli or _resolve_lock_relpath(
+            lock_data, local_app_data, "optionalSidecars", "powerpointcli", "localRelativePath"
+        )
+        resolved_master = resolved_master or (base / "engines" / "ppt-master")
+        resolved_effects = resolved_effects or (base / "assets" / "ppt-effects")
 
     return EnginePaths(
         repo_root=root,
@@ -85,6 +96,7 @@ def resolve_engine_paths(
         ppt_master_dir=resolved_master,
         ppt_effects_dir=resolved_effects,
         sidecar_lock=lock_path if lock_path.is_file() else None,
+        powerpointcli_bin=resolved_ppcli,
     )
 
 

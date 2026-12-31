@@ -38,6 +38,7 @@ class EnginePaths:
     ppt_master_dir: Path | None = None
     ppt_effects_dir: Path | None = None
     sidecar_lock: Path | None = None
+    powerpointcli_bin: Path | None = None
 
 
 @dataclass(frozen=True)
@@ -154,3 +155,39 @@ class DistillResult:
     layout_mode: LayoutMode
     verified: bool
     verify_status: str
+
+
+@dataclass(frozen=True)
+class RefStyleProfile:
+    """Theme colors, fonts, dimensions, and layout names extracted from one .pptx."""
+
+    source_pptx: Path
+    palette: tuple[tuple[str, str], ...]
+    major_font: str
+    minor_font: str
+    slide_size_emu: tuple[int, int]
+    layout_names: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class MultiRefStylePlan:
+    """Blended style plan across 1..N reference .pptx files with conflict attribution."""
+
+    sources: tuple[Path, ...]
+    palette: tuple[tuple[str, str], ...]
+    major_font: str
+    minor_font: str
+    slide_size_emu: tuple[int, int]
+    layout_names: tuple[str, ...]
+    conflicts: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class ManimSliceResult:
+    """Result of Manim theme-blended render or silent native Morph fallback."""
+
+    mode: Literal["manim_video", "native_morph_fallback"]
+    bg_hex: str
+    video_path: Path | None
+    morph_steps: tuple[dict[str, object], ...]
+    fallback_reason: str

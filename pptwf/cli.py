@@ -12,8 +12,9 @@ from typing import Sequence
 
 from pptwf.com_bridge import PowerPointComBridge
 from pptwf.distiller import distill_effect_recipe
+from pptwf.engine_manim import ManimEngine
 from pptwf.engine_officecli import OfficeCliEngine
-from pptwf.engine_pptmaster import PptMasterEngine
+from pptwf.engine_pptmaster import PptMasterEngine, blend_ref_styles, write_style_blend_json
 from pptwf.errors import InvalidPptxError, PptwfError
 from pptwf.ooxml_graft import graft_slides_raw_zip
 from pptwf.paths import resolve_from_env_mapping
@@ -54,6 +55,16 @@ def _register_extra_subparsers(sub: argparse._SubParsersAction[argparse.Argument
     p_dis.add_argument("--name", required=True)
     p_dis.add_argument("--out-dir", type=Path, default=None)
     p_dis.add_argument("--smoke-live", action="store_true")
+
+    p_sc = sub.add_parser("style-clone", help="Blend theme palette/fonts/layouts from 1..N reference .pptx files")
+    p_sc.add_argument("refs", nargs="+", type=Path)
+    p_sc.add_argument("--out", type=Path, required=True)
+
+    p_mn = sub.add_parser("manim-slice", help="Render Manim theme-blended MP4 or silently downgrade to native Morph")
+    p_mn.add_argument("--bg-hex", required=True)
+    p_mn.add_argument("--steps", type=int, required=True)
+    p_mn.add_argument("--script", type=Path, default=None)
+    p_mn.add_argument("--out-dir", type=Path, required=True)
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -199,6 +210,27 @@ def _cmd_distill(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_style_clone(args: argparse.Namespace) -> int:
+    plan = blend_ref_styles(args.refs)
+    out_path = write_style_blend_json(plan, args.out)
+    out = {"out_json": str(out_path), "sources": len(plan.sources), "conflicts": list(plan.conflicts)}
+    print(json.dumps(out, ensure_ascii=False, indent=2))
+    return 0
+
+
+def _cmd_manim_slice(args: argparse.Namespace) -> int:
+    res = ManimEngine().render_or_fallback(args.bg_hex, args.steps, args.out_dir, script_path=args.script)
+    out = {
+        "mode": res.mode,
+        "bg_hex": res.bg_hex,
+        "video_path": str(res.video_path) if res.video_path else None,
+        "morph_steps": len(res.morph_steps),
+        "fallback_reason": res.fallback_reason,
+    }
+    print(json.dumps(out, ensure_ascii=False, indent=2))
+    return 0
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     """Run pptwf CLI and return process exit code."""
     parser = _build_parser()
@@ -213,6 +245,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             "reload": lambda: _cmd_reload(args),
             "rollback": lambda: _cmd_rollback(args.workspaces_root, args.stream, args.deck_id, args.snapshot),
             "distill": lambda: _cmd_distill(args),
+            "style-clone": lambda: _cmd_style_clone(args),
+            "manim-slice": lambda: _cmd_manim_slice(args),
         }
         return dispatch[args.command]()
     except PptwfError as exc:

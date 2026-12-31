@@ -4,25 +4,24 @@ from __future__ import annotations
 
 import os
 import subprocess
-import tempfile
-import zipfile
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Sequence
 
-try:
-    from lxml import etree as ET
-except ImportError:
-    import xml.etree.ElementTree as ET  # type: ignore[no-redef]
-
 from pptwf.errors import EngineMissingError, PolicyViolationError, PptwfError
 from pptwf.models import DeckManifest, EnginePaths
+from pptwf.ooxml_guard import (
+    restore_implicit_morph_renames,
+    restore_non_target_slides,
+    snapshot_non_target_slides,
+    snapshot_slide_cnvpr_names,
+    stamp_new_model3d_anchor,
+)
 from pptwf.paths import load_sidecar_lock, resolve_officecli_spec, verify_locked_binary
 
 RunnerFn = Callable[[Sequence[str], Path], subprocess.CompletedProcess[str]]
 _PROTECTED_OWNERS = frozenset({"effect-transplant", "manual-locked"})
 _ALLOWED_SUBCOMMANDS = frozenset({"create", "add", "set", "validate", "save", "close"})
-_NS_P = "http://schemas.openxmlformats.org/presentationml/2006/main"
 
 
 @dataclass(frozen=True)
@@ -128,8 +127,10 @@ class OfficeCliEngine:
         rot_xyz: tuple[float, float, float] = (0.0, 0.0, 0.0),
         box_cm: tuple[float, float, float, float] = (10.0, 4.0, 10.0, 9.0),
     ) -> OfficeCliResult:
-        """Insert native .glb 3D model, flush resident, and tag !!wf3d_<id> for Morph."""
+        """Insert native .glb 3D model, isolate blast radius, and stamp new !!wf3d_<id>."""
         pptx_path, glb_path = pptx_path.resolve(), glb_path.resolve()
+        non_target = snapshot_non_target_slides(pptx_path, slide_index)
+        before_ids = frozenset(snapshot_slide_cnvpr_names(pptx_path, slide_index).keys())
         rx, ry, rz = rot_xyz
         x_cm, y_cm, w_cm, h_cm = box_cm
         args = [
@@ -152,7 +153,8 @@ class OfficeCliEngine:
         ]
         res = self._exec("add", args, pptx_path.parent)
         self.close(pptx_path)
-        _stamp_last_model3d_name(pptx_path, slide_index, f"!!wf3d_{model_id}")
+        restore_non_target_slides(pptx_path, non_target)
+        stamp_new_model3d_anchor(pptx_path, slide_index, before_ids, model_id)
         return res
 
     def add_slide_zoom(
@@ -163,8 +165,9 @@ class OfficeCliEngine:
         *,
         box_cm: tuple[float, float, float, float] = (18.0, 5.0, 8.0, 4.5),
     ) -> OfficeCliResult:
-        """Insert a native Slide Zoom navigation tile using verified target= prop."""
+        """Insert a native Slide Zoom navigation tile with non-target slide isolation."""
         pptx_path = pptx_path.resolve()
+        non_target = snapshot_non_target_slides(pptx_path, source_slide)
         x_cm, y_cm, w_cm, h_cm = box_cm
         args = [
             str(pptx_path),
@@ -184,6 +187,7 @@ class OfficeCliEngine:
         ]
         res = self._exec("add", args, pptx_path.parent)
         self.close(pptx_path)
+        restore_non_target_slides(pptx_path, non_target)
         return res
 
     def set_chart_by_series(
@@ -195,8 +199,9 @@ class OfficeCliEngine:
         effect: str = "wipe",
         duration_ms: int = 500,
     ) -> OfficeCliResult:
-        """Apply native chartBuild=series reveal animation on an embedded Excel chart."""
+        """Apply native chartBuild=series reveal animation with non-target isolation."""
         pptx_path = pptx_path.resolve()
+        non_target = snapshot_non_target_slides(pptx_path, slide_index)
         args = [
             str(pptx_path),
             f"/slide[{slide_index}]/chart[{chart_index}]",
@@ -215,6 +220,7 @@ class OfficeCliEngine:
         ]
         res = self._exec("add", args, pptx_path.parent)
         self.close(pptx_path)
+        restore_non_target_slides(pptx_path, non_target)
         return res
 
     def set_transition(
@@ -225,10 +231,13 @@ class OfficeCliEngine:
         *,
         manifest: DeckManifest | None = None,
     ) -> OfficeCliResult:
-        """Set slide transition while hard-blocking morph on protected slides."""
+        """Set slide transition with blast-radius isolation and morph !! rename guard."""
         pptx_path = pptx_path.resolve()
-        if manifest is not None and transition.strip().lower().startswith("morph"):
+        is_morph = transition.strip().lower().startswith("morph")
+        if manifest is not None and is_morph:
             _assert_morph_allowed(manifest, slide_index)
+        non_target = snapshot_non_target_slides(pptx_path, slide_index)
+        orig_names = snapshot_slide_cnvpr_names(pptx_path, slide_index) if is_morph else {}
         args = [
             str(pptx_path),
             f"/slide[{slide_index}]",
@@ -237,6 +246,9 @@ class OfficeCliEngine:
         ]
         res = self._exec("set", args, pptx_path.parent)
         self.close(pptx_path)
+        restore_non_target_slides(pptx_path, non_target)
+        if is_morph and orig_names:
+            restore_implicit_morph_renames(pptx_path, slide_index, orig_names)
         return res
 
 
@@ -246,70 +258,3 @@ def _assert_morph_allowed(manifest: DeckManifest, slide_index: int) -> None:
             raise PolicyViolationError(
                 f"Slide {slide_index} is owned by {slide.motion_owner}; morph transition is forbidden"
             )
-
-
-def _resolve_slide_part_by_order(zin: zipfile.ZipFile, slide_index: int) -> str:
-    """Map 1-based presentation slide order to actual ppt/slides/slideN.xml part."""
-    fallback = f"ppt/slides/slide{slide_index}.xml"
-    names = set(zin.namelist())
-    if "ppt/presentation.xml" not in names or "ppt/_rels/presentation.xml.rels" not in names:
-        return fallback
-    pres = ET.fromstring(zin.read("ppt/presentation.xml"))
-    sld_ids = pres.findall(f".//{{{_NS_P}}}sldId")
-    if not (1 <= slide_index <= len(sld_ids)):
-        return fallback
-    rid = sld_ids[slide_index - 1].attrib.get("{http://schemas.openxmlformats.org/officeDocument/2006/relationships}id")
-    rels = ET.fromstring(zin.read("ppt/_rels/presentation.xml.rels"))
-    for rel in rels:
-        if rel.attrib.get("Id") == rid:
-            tgt = rel.attrib.get("Target", "").lstrip("/")
-            return tgt if tgt.startswith("ppt/") else f"ppt/{tgt}"
-    return fallback
-
-
-def _stamp_last_model3d_name(pptx_path: Path, slide_index: int, shape_name: str) -> None:
-    """Stamp !!wf3d_<id> onto the most recently inserted 3D model element on slide."""
-    if not pptx_path.is_file():
-        return
-    with zipfile.ZipFile(pptx_path, "r") as zin:
-        part = _resolve_slide_part_by_order(zin, slide_index)
-        if part not in zin.namelist():
-            return
-        root = ET.fromstring(zin.read(part))
-        target_cnv = _find_last_model3d_cnvpr(root)
-        if target_cnv is None:
-            return
-        target_cnv.attrib["name"] = shape_name
-        updated = ET.tostring(root, encoding="utf-8", xml_declaration=True)
-        entries = [(info, updated if info.filename == part else zin.read(info.filename)) for info in zin.infolist()]
-    _write_entries_atomic(pptx_path, entries)
-
-
-def _find_last_model3d_cnvpr(root: ET.Element) -> ET.Element | None:
-    candidates: list[ET.Element] = []
-    for node in root.iter():
-        if node.tag.endswith("}model3d") or node.tag.endswith("}sp3d"):
-            cnv = node.find(f".//{{{_NS_P}}}cNvPr")
-            if cnv is not None:
-                candidates.append(cnv)
-    if candidates:
-        return candidates[-1]
-    pics = list(root.iter(f"{{{_NS_P}}}pic"))
-    if pics:
-        return pics[-1].find(f".//{{{_NS_P}}}cNvPr")
-    return None
-
-
-def _write_entries_atomic(pptx_path: Path, entries: Sequence[tuple[zipfile.ZipInfo, bytes]]) -> None:
-    fd, tmp_name = tempfile.mkstemp(dir=str(pptx_path.parent), prefix=".m3d_", suffix=".pptx")
-    os.close(fd)
-    tmp_path = Path(tmp_name)
-    try:
-        with zipfile.ZipFile(tmp_path, "w", compression=zipfile.ZIP_DEFLATED) as zout:
-            for info, payload in entries:
-                zout.writestr(info, payload)
-        os.replace(tmp_path, pptx_path)
-    except BaseException:
-        if tmp_path.exists():
-            tmp_path.unlink()
-        raise

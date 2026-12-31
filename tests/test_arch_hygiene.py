@@ -19,6 +19,7 @@ LAYER_MAP: dict[str, int] = {
     "preflight": 1,
     "workspace": 2,
     "ooxml_graft": 2,
+    "ooxml_guard": 2,
     "master_clone": 2,
     "effect_transplant": 2,
     "engine_pptmaster": 3,

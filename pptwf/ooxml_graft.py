@@ -65,9 +65,10 @@ class SlideFingerprint:
 
 
 _XML_SPACE_ATTR = "{http://www.w3.org/XML/1998/namespace}space"
+_MC_IGNORABLE_ATTR = "{http://schemas.openxmlformats.org/markup-compatibility/2006}Ignorable"
 _TEXT_PRESERVE_TAGS = frozenset({
-    "http://schemas.openxmlformats.org/drawingml/2006/main}t",
-    "http://schemas.openxmlformats.org/drawingml/2006/main}fld",
+    "{http://schemas.openxmlformats.org/drawingml/2006/main}t",
+    "{http://schemas.openxmlformats.org/drawingml/2006/main}fld",
 })
 
 
@@ -75,33 +76,45 @@ def _sha256_bytes(payload: bytes) -> str:
     return hashlib.sha256(payload).hexdigest()
 
 
-def _strip_structural_whitespace(root: ET.Element) -> None:
-    for el in root.iter():
-        if el.tail is not None and not el.tail.strip():
-            el.tail = None
-        preserve = el.attrib.get(_XML_SPACE_ATTR) == "preserve" or any(el.tag.endswith(s) for s in _TEXT_PRESERVE_TAGS)
-        if not preserve and el.text is not None and not el.text.strip():
-            el.text = None
+def _hash_semantic_tree(elem: ET.Element) -> bytes:
+    """Compute Clark-expanded-name semantic tree digest invariant to xmlns/formatting."""
+    digest = hashlib.sha256()
+    digest.update(f"E:{elem.tag}\0".encode("utf-8"))
+    for attr_name, attr_val in sorted(elem.attrib.items()):
+        if attr_name == _MC_IGNORABLE_ATTR:
+            continue
+        digest.update(f"A:{attr_name}={attr_val}\0".encode("utf-8"))
+    preserve = elem.attrib.get(_XML_SPACE_ATTR) == "preserve" or elem.tag in _TEXT_PRESERVE_TAGS
+    raw_text = elem.text or ""
+    text_val = raw_text if preserve else (raw_text.strip() if raw_text.strip() else "")
+    digest.update(f"T:{len(text_val)}:{text_val}\0".encode("utf-8"))
+    for child in elem:
+        if not isinstance(child.tag, str):
+            continue
+        digest.update(b"C:")
+        digest.update(_hash_semantic_tree(child))
+        tail = child.tail or ""
+        tail_val = tail if preserve else (tail.strip() if tail.strip() else "")
+        if tail_val:
+            digest.update(f"L:{len(tail_val)}:{tail_val}\0".encode("utf-8"))
+    return digest.digest()
 
 
-def _serialize_c14n(elem: ET.Element) -> bytes:
-    _strip_structural_whitespace(elem)
-    if hasattr(ET, "LxmlError"):
-        return ET.tostring(elem, method="c14n")
-    return _STD_ET.canonicalize(ET.tostring(elem, encoding="unicode")).encode("utf-8")
+def _serialize_semantic_digest(elem: ET.Element) -> bytes:
+    return b"semantic-tree-sha256:" + _hash_semantic_tree(elem).hex().encode("ascii")
 
 
 def canonicalize_slide_xml(xml_bytes: bytes) -> bytes:
-    """Canonicalize slide XML while preserving real text nodes (<a:t>/<a:fld>) verbatim."""
+    """Return Clark-expanded semantic digest bytes preserving <a:t>/<a:fld> verbatim."""
     try:
         root = ET.fromstring(xml_bytes)
     except ET.ParseError as exc:
         raise InvalidPptxError(f"Invalid slide XML: {exc}") from exc
-    return _serialize_c14n(root)
+    return _serialize_semantic_digest(root)
 
 
 def extract_timing_bytes(slide_xml: bytes) -> bytes:
-    """Extract canonical serialized bytes of <p:timing> subtree, or empty bytes."""
+    """Extract canonical semantic digest bytes of <p:timing> subtree, or empty bytes."""
     try:
         root = ET.fromstring(slide_xml)
     except ET.ParseError as exc:
@@ -109,7 +122,7 @@ def extract_timing_bytes(slide_xml: bytes) -> bytes:
     timing = root.find(f"{{{_NS_P}}}timing")
     if timing is None:
         return b""
-    return _serialize_c14n(timing)
+    return _serialize_semantic_digest(timing)
 
 
 def fingerprint_pptx(pptx_path: Path) -> tuple[SlideFingerprint, ...]:

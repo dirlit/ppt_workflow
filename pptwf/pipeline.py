@@ -28,8 +28,11 @@ from pptwf.workspace import create_snapshot, load_manifest, save_manifest
 
 _PHOTO_EXTS = frozenset({".jpg", ".jpeg", ".png", ".webp", ".bmp"})
 _MODEL3D_EXTS = frozenset({".glb", ".gltf"})
+_DOC_EXTS = frozenset({".pdf", ".md", ".docx"})
 _PURE_VECTOR_EFFECTS = ("016_sweep_glow", "008_vector_grid", "021_wordcloud")
 _PHOTO_EFFECTS = ("007_ring_blades", "018_camera_whip", "020_photo_relay")
+_VECTOR_ROUTING = ("016_sweep_glow", "svg_to_drawingml", "chart_by_series", "slide_zoom")
+_PHOTO_ROUTING = ("007_ring_blades", "svg_to_drawingml", "chart_by_series", "slide_zoom")
 
 
 @dataclass(frozen=True)
@@ -42,18 +45,40 @@ class PipelineResult:
     snapshot_path: Path | None
 
 
+def _png_has_alpha(path: Path) -> bool:
+    """Detect whether an existing PNG file has an alpha/transparency channel."""
+    if path.suffix.lower() != ".png" or not path.is_file():
+        return False
+    try:
+        from PIL import Image  # type: ignore[import-not-found]
+
+        with Image.open(path) as img:
+            return "A" in img.getbands() or "transparency" in img.info
+    except ImportError:
+        head = path.read_bytes()[:256]
+        return len(head) >= 26 and head[:8] == b"\x89PNG\r\n\x1a\n" and (head[25] in (4, 6) or b"tRNS" in head)
+
+
 def ingest_assets(source_paths: Iterable[Path]) -> IngestPlan:
     """Inventory user inputs and auto-route zero-photo decks to pure vector effects."""
     resolved = tuple(p.resolve() for p in source_paths)
     has_photos = any(p.suffix.lower() in _PHOTO_EXTS for p in resolved)
     has_3d = any(p.suffix.lower() in _MODEL3D_EXTS for p in resolved)
+    docs = tuple(p for p in resolved if p.suffix.lower() in _DOC_EXTS)
+    refs = tuple(p for p in resolved if p.suffix.lower() == ".pptx")
+    alphas = tuple(p for p in resolved if _png_has_alpha(p))
     effects = _PHOTO_EFFECTS if has_photos else _PURE_VECTOR_EFFECTS
+    routing = _PHOTO_ROUTING if has_photos else _VECTOR_ROUTING
     return IngestPlan(
         has_photos=has_photos,
         has_3d_models=has_3d,
         recommended_effects=effects,
         use_vector_opening=not has_photos,
         source_files=resolved,
+        doc_sources=docs,
+        reference_pptx=refs,
+        alpha_pngs=alphas,
+        routing_steps=routing,
     )
 
 

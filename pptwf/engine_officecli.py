@@ -36,11 +36,13 @@ class OfficeCliResult:
 
 
 def _default_runner(cmd: Sequence[str], cwd: Path) -> subprocess.CompletedProcess[str]:
+    env = {**os.environ, "OFFICECLI_SKIP_UPDATE": "1", "OFFICECLI_NO_AUTO_RESIDENT": "1"}
     return subprocess.run(
         list(cmd),
         cwd=str(cwd),
         capture_output=True,
         text=True,
+        env=env,
         check=False,
     )
 

@@ -196,3 +196,67 @@ def _rewrite_zip_preserving_raw(
             for info in zin.infolist():
                 payload = part_overrides.get(info.filename, zin.read(info.filename))
                 zout.writestr(info, payload)
+
+
+_NS_A = "http://schemas.openxmlformats.org/drawingml/2006/main"
+_LOCK_ATTRS = frozenset(
+    {"noMove", "noChangeShapeType", "noSelect", "noTextEdit", "noResize", "noRot", "noEditPoints", "noGrp", "noUngrp"}
+)
+
+
+def _is_shape_locked(sp: ET.Element) -> bool:
+    """Return True if shape has native <a:spLocks> or @lock marker in name/descr."""
+    cnv = sp.find(f".//{{{_NS_P}}}cNvPr")
+    if cnv is not None:
+        marker = f"{cnv.attrib.get('name', '')} {cnv.attrib.get('descr', '')}".lower()
+        if "@lock" in marker:
+            return True
+    locks = sp.find(f".//{{{_NS_A}}}spLocks")
+    if locks is None:
+        return False
+    return any(
+        locks.attrib.get(attr, "").lower() in {"1", "true"}
+        for attr in _LOCK_ATTRS
+    )
+
+
+def _find_target_shape(root: ET.Element, shape_id_or_name: str | int) -> ET.Element:
+    key = str(shape_id_or_name)
+    for sp in root.iter(f"{{{_NS_P}}}sp"):
+        cnv = sp.find(f"./{{{_NS_P}}}nvSpPr/{{{_NS_P}}}cNvPr")
+        if cnv is not None and (cnv.attrib.get("id") == key or cnv.attrib.get("name") == key):
+            return sp
+    raise InvalidPptxError(f"Shape {shape_id_or_name!r} not found on slide")
+
+
+def patch_slide_text_inplace(
+    target_pptx: Path,
+    slide_index: int,
+    shape_id_or_name: str | int,
+    new_text: str,
+    *,
+    manifest: DeckManifest | None = None,
+    output_pptx: Path | None = None,
+) -> Path:
+    """In-place replace <a:t> text while preserving cNvPr/@id, <a:rPr>, and <a:spLocks>."""
+    if not target_pptx.is_file():
+        raise InvalidPptxError(f"Target PPTX not found: {target_pptx}")
+    if manifest is not None:
+        _assert_not_manual_locked(target_pptx, manifest, (slide_index,))
+    with zipfile.ZipFile(target_pptx, "r") as zf:
+        idx_to_part = dict(_ordered_slide_parts(zf))
+        part = idx_to_part.get(slide_index)
+        if part is None:
+            raise InvalidPptxError(f"Slide {slide_index} out of range")
+        root = ET.fromstring(zf.read(part))
+    sp = _find_target_shape(root, shape_id_or_name)
+    if _is_shape_locked(sp):
+        raise ManualLockError(f"Shape {shape_id_or_name!r} on slide {slide_index} is locked via <a:spLocks>/@lock")
+    text_nodes = list(sp.iter(f"{{{_NS_A}}}t"))
+    if not text_nodes:
+        raise InvalidPptxError(f"Shape {shape_id_or_name!r} has no <a:t> text runs")
+    text_nodes[0].text = new_text
+    for extra in text_nodes[1:]:
+        extra.text = ""
+    updated = ET.tostring(root, encoding="utf-8", xml_declaration=True)
+    return graft_slides_raw_zip(target_pptx, {slide_index: updated}, manifest=manifest, output_pptx=output_pptx)

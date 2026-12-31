@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Sequence
 
 from pptwf.com_bridge import PowerPointComBridge
+from pptwf.distiller import distill_effect_recipe
 from pptwf.engine_officecli import OfficeCliEngine
 from pptwf.engine_pptmaster import PptMasterEngine
 from pptwf.errors import InvalidPptxError, PptwfError
@@ -28,6 +29,31 @@ def _add_ws_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--workspaces-root", type=Path, required=True)
     parser.add_argument("--stream", choices=("research", "competition", "template"), required=True)
     parser.add_argument("--deck-id", required=True)
+
+
+def _register_extra_subparsers(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
+    p_qa = sub.add_parser("qa", help="Run zero-ffmpeg L1/L2/L3 visual QA on a PPTX")
+    p_qa.add_argument("pptx", type=Path)
+    p_qa.add_argument("--qa-dir", type=Path, required=True)
+    p_qa.add_argument("--hero-slides", nargs="*", type=int, default=[])
+    p_qa.add_argument("--beat-slides", nargs="*", type=int, default=[])
+    p_qa.add_argument("--live", action="store_true")
+
+    p_rld = sub.add_parser("reload", help="Safely hot-reload staged.pptx into open PowerPoint")
+    _add_ws_args(p_rld)
+    p_rld.add_argument("--staged", type=Path, required=True)
+    p_rld.add_argument("--goto-slide", type=int, default=None)
+
+    p_rb = sub.add_parser("rollback", help="Restore deck.pptx from latest or specified snapshot")
+    _add_ws_args(p_rb)
+    p_rb.add_argument("--snapshot", type=Path, default=None)
+
+    p_dis = sub.add_parser("distill", help="Distill external .pptx slides into an effect recipe")
+    p_dis.add_argument("source_pptx", type=Path)
+    p_dis.add_argument("--slides", required=True, help="1-based slide range, e.g. 1-3 or 1,3")
+    p_dis.add_argument("--name", required=True)
+    p_dis.add_argument("--out-dir", type=Path, default=None)
+    p_dis.add_argument("--smoke-live", action="store_true")
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -54,21 +80,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_grf.add_argument("--source-slide", type=int, required=True)
     p_grf.add_argument("--target-slide", type=int, required=True)
 
-    p_qa = sub.add_parser("qa", help="Run zero-ffmpeg L1/L2/L3 visual QA on a PPTX")
-    p_qa.add_argument("pptx", type=Path)
-    p_qa.add_argument("--qa-dir", type=Path, required=True)
-    p_qa.add_argument("--hero-slides", nargs="*", type=int, default=[])
-    p_qa.add_argument("--beat-slides", nargs="*", type=int, default=[])
-    p_qa.add_argument("--live", action="store_true")
-
-    p_rld = sub.add_parser("reload", help="Safely hot-reload staged.pptx into open PowerPoint")
-    _add_ws_args(p_rld)
-    p_rld.add_argument("--staged", type=Path, required=True)
-    p_rld.add_argument("--goto-slide", type=int, default=None)
-
-    p_rb = sub.add_parser("rollback", help="Restore deck.pptx from latest or specified snapshot")
-    _add_ws_args(p_rb)
-    p_rb.add_argument("--snapshot", type=Path, default=None)
+    _register_extra_subparsers(sub)
     return parser
 
 
@@ -79,6 +91,10 @@ def _cmd_ingest(files: Sequence[Path]) -> int:
         "has_3d_models": plan.has_3d_models,
         "use_vector_opening": plan.use_vector_opening,
         "recommended_effects": list(plan.recommended_effects),
+        "routing_steps": list(plan.routing_steps),
+        "doc_sources": [str(p) for p in plan.doc_sources],
+        "reference_pptx": [str(p) for p in plan.reference_pptx],
+        "alpha_pngs": [str(p) for p in plan.alpha_pngs],
     }
     print(json.dumps(payload, ensure_ascii=False, indent=2))
     return 0
@@ -166,6 +182,23 @@ def _cmd_rollback(root: Path, stream: str, deck_id: str, snapshot: Path | None) 
     return 0
 
 
+def _cmd_distill(args: argparse.Namespace) -> int:
+    out_dir = args.out_dir or (_REPO_ROOT / "recipes" / args.name)
+    res = distill_effect_recipe(args.source_pptx, args.slides, args.name, out_dir, smoke_live=args.smoke_live)
+    out = {
+        "name": res.name,
+        "out_dir": str(res.out_dir),
+        "reference_pptx": str(res.reference_pptx),
+        "spec_json": str(res.spec_json),
+        "recipe_md": str(res.recipe_md),
+        "layout_mode": res.layout_mode,
+        "verified": res.verified,
+        "verify_status": res.verify_status,
+    }
+    print(json.dumps(out, ensure_ascii=False, indent=2))
+    return 0
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     """Run pptwf CLI and return process exit code."""
     parser = _build_parser()
@@ -179,6 +212,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             "qa": lambda: _cmd_qa(args),
             "reload": lambda: _cmd_reload(args),
             "rollback": lambda: _cmd_rollback(args.workspaces_root, args.stream, args.deck_id, args.snapshot),
+            "distill": lambda: _cmd_distill(args),
         }
         return dispatch[args.command]()
     except PptwfError as exc:

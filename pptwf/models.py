@@ -136,3 +136,21 @@ class IngestPlan:
     recommended_effects: tuple[str, ...]
     use_vector_opening: bool
     source_files: tuple[Path, ...]
+    doc_sources: tuple[Path, ...] = ()
+    reference_pptx: tuple[Path, ...] = ()
+    alpha_pngs: tuple[Path, ...] = ()
+    routing_steps: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class DistillResult:
+    """Output summary of pptwf.distiller.distill_effect_recipe."""
+
+    name: str
+    out_dir: Path
+    reference_pptx: Path
+    spec_json: Path
+    recipe_md: Path
+    layout_mode: LayoutMode
+    verified: bool
+    verify_status: str

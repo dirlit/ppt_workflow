@@ -1,13 +1,13 @@
 {
   "tool": "officecli",
   "repo": "iOfficeAI/OfficeCLI",
-  "version": "v1.0.167",
+  "version": "v1.0.169",
   "platform": "win-x64",
   "asset": "officecli-win-x64.exe",
-  "downloadUrl": "https://github.com/iOfficeAI/OfficeCLI/releases/download/v1.0.167/officecli-win-x64.exe",
-  "checksumsUrl": "https://github.com/iOfficeAI/OfficeCLI/releases/download/v1.0.167/SHA256SUMS",
-  "sha256": "438f2b8ea82b5da25e1633b9d2cceb148b8f98179925a9cd89d6c889942f9b9f",
-  "localRelativePath": "ppt_workflow\\sidecar\\officecli\\v1.0.167\\officecli-win-x64.exe",
+  "downloadUrl": "https://github.com/iOfficeAI/OfficeCLI/releases/download/v1.0.169/officecli-win-x64.exe",
+  "checksumsUrl": "https://github.com/iOfficeAI/OfficeCLI/releases/download/v1.0.169/SHA256SUMS",
+  "sha256": "a6c0bf845b0e3328b3d60290624d30084cd76f1edaad2a19db722acddf820936",
+  "localRelativePath": "ppt_workflow\\sidecar\\officecli\\v1.0.169\\officecli-win-x64.exe",
   "engines": {
     "pptMaster": {
       "repo": "hugohe3/ppt-master",

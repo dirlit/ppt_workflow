@@ -15,12 +15,14 @@ description: Native PowerPoint + open-source motion arsenal workflow (pure Pytho
 - `python -m pptwf qa <deck.pptx> --qa-dir <dir> [--live] [--hero-slides ...] [--beat-slides ...]`：L1/L2（`lxml hidden="1"` 点击步进 + 1920×1080 逐页 PNG）/L3（1–4 页切片 `CreateVideo` 零 `ffmpeg` 动态审帧）。
 - `python -m pptwf reload` / `rollback`：安全热重载（`pres.Saved==False` 必抛 `DirtyUserSessionError`）与 `<0.2s` 快照比特还原。
 
+- `python -m pptwf distill <source.pptx> --slides 1-3 --name <name> [--out-dir <dir>] [--smoke-live]`：蒸馏外部 `.pptx` 动效为最小 `reference/effect.pptx` + `spec.json` + ≤15 行 `recipe.md`。
+
 ## 安全与不可变快照规则
 - 每次写盘前必落不可变快照 `snapshots/snap_<ts>.pptx`，随时 `python -m pptwf rollback` 比特级还原。
-- 手改页经 XML+`<p:timing>` SHA-256 自动晋升 `manual-locked`，AI 改其他页时采用 RAW ZIP 字节直拷，手改页零变动。
+- 手改页经 XML+`<p:timing>` SHA-256 自动晋升 `manual-locked`，AI 改其他页时采用 RAW ZIP 字节直拷，手改页零变动；页内原地改字严守 `<a:spLocks>` 与 `@lock` 块级保护。
 - 真机已打开且 `pres.Saved == False` 时必抛 `DirtyUserSessionError` 硬阻断覆盖；`Presentations.Count > 0` 绝不调用 `app.Quit()`。
 
 ## 按需渐进加载（禁止首轮全量塞上下文）
 - 美学风格手册：`docs/art-references/`（按需仅读目标单流 1 份）。
-- 动效配方卡：外置 `assets/ppt-effects/<id>/recipe.md`（仅读命中配方 ≤15 行摘要）。
-- 科研机制图规则卡：`docs/rules/sci-diagram-card.md`（M2 启用）。
+- 动效配方卡：外置 `assets/ppt-effects/<id>/recipe.md` 或 `recipes/<name>/recipe.md`（仅读命中配方 ≤15 行摘要）。
+- 科研机制图规则卡：`docs/rules/sci-diagram-card.md`（4 阶段矢量重绘 + 原子栅格 5 项硬声明，按需加载）。

@@ -10,6 +10,7 @@ from pptwf.com_bridge import (
     MSO_AUTOMATION_SECURITY_FORCE_DISABLE,
     PP_ALERTS_NONE,
     PowerPointComBridge,
+    _lower_window,
 )
 from pptwf.errors import ComBridgeError, DirtyUserSessionError
 
@@ -215,6 +216,27 @@ class TestComBridgeContract(unittest.TestCase):
             bridge = PowerPointComBridge(app_factory=lambda: (app, False))
             with self.assertRaises(ComBridgeError):
                 bridge.hot_reload(deck, deck)
+
+    def test_lower_window_falls_back_to_pptframeclass_on_late_bound_com(self) -> None:
+        from unittest import mock
+
+        class _LateBoundComApp:
+            def HWND(self) -> int:
+                raise AssertionError("PowerPoint.Application has no COM HWND member")
+
+        class _IntHwndApp:
+            HWND = 0x5678
+
+        seen: list[int] = []
+        fake_user32 = mock.Mock()
+        fake_user32.FindWindowW.return_value = 0x9999
+        fake_user32.SetWindowPos.side_effect = lambda h, *_: seen.append(h)
+        with mock.patch("pptwf.com_bridge.os.name", "nt"), mock.patch("pptwf.com_bridge.ctypes") as fake_ct:
+            fake_ct.windll.user32 = fake_user32
+            _lower_window(_LateBoundComApp())  # type: ignore[arg-type]
+            _lower_window(_IntHwndApp())  # type: ignore[arg-type]
+        fake_user32.FindWindowW.assert_called_once_with("PPTFrameClass", None)
+        self.assertEqual(seen, [0x9999, 0x5678])
 
 
 if __name__ == "__main__":

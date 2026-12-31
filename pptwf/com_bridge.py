@@ -154,7 +154,10 @@ def _pump_messages() -> None:
 
 
 def _lower_window(app: PowerPointAppProto) -> None:
-    hwnd = getattr(app, "HWND", 0) if os.name == "nt" else 0
+    if os.name != "nt":
+        return
+    raw = getattr(app, "HWND", 0)
+    hwnd = raw if type(raw) is int and raw > 0 else ctypes.windll.user32.FindWindowW("PPTFrameClass", None)
     if hwnd:
         ctypes.windll.user32.SetWindowPos(int(hwnd), _HWND_BOTTOM, 0, 0, 0, 0, _SWP_NOACTIVATE_FLAGS)
 
@@ -206,12 +209,7 @@ class PowerPointComBridge:
         return ComSessionResult(self_started=self_started, did_quit=did_quit[0])
 
     def export_shadow_copy_pngs(
-        self,
-        deck_pptx: Path,
-        out_dir: Path,
-        *,
-        width: int = 1920,
-        height: int = 1080,
+        self, deck_pptx: Path, out_dir: Path, *, width: int = 1920, height: int = 1080,
     ) -> tuple[tuple[Path, ...], ComSessionResult]:
         """Export slides via Shadow-Copy headless open; retry non-activating window on black frame."""
         out_dir.mkdir(parents=True, exist_ok=True)
@@ -221,7 +219,7 @@ class PowerPointComBridge:
             retried = False
             with self._session() as (app, self_started, did_quit):
                 images = self._export_once(app, shadow, out_dir, width, height, with_window=False)
-                if images and not is_frame_non_black(images[0], frame_reader=self._frame_reader):
+                if images and not any(is_frame_non_black(p, frame_reader=self._frame_reader) for p in images):
                     retried = True
                     images = self._export_once(app, shadow, out_dir, width, height, with_window=True)
         return images, ComSessionResult(self_started=self_started, did_quit=did_quit[0], retried_visible_window=retried)

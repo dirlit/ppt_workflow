@@ -27,5 +27,5 @@ description: Native PowerPoint + open-source motion arsenal workflow (pure Pytho
 
 ## 按需渐进加载（禁止首轮全量塞上下文）
 - 美学风格手册：`docs/art-references/`（按需仅读目标单流 1 份）。
-- 动效配方卡：外置 `assets/ppt-effects/<id>/recipe.md` 或 `recipes/<name>/recipe.md`（仅读命中配方 ≤15 行摘要）。
+- 动效配方卡：外置 `assets/ppt-effects/effects/<NNN>_*/` 或 `recipes/<name>/recipe.md`（优先使用 `ingest` 输出的 `resolved_effect_dirs` 或 `resolve_effect_dir` 按编号前缀解析，仅读命中配方 ≤15 行摘要）。
 - 科研机制图规则卡：`docs/rules/sci-diagram-card.md`（4 阶段矢量重绘 + 原子栅格 5 项硬声明，按需加载）。

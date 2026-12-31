@@ -53,6 +53,13 @@
       "localRelativePath": "ppt_workflow\\engines\\ppt-master",
       "modifySourceAllowed": false,
       "registerSkillAllowed": false
+    },
+    "pptEffects": {
+      "repo": "HY-hue113/ppt-effects",
+      "commit": "91746f61ab6876e38f63bcb64bbe29fac54ac896",
+      "localRelativePath": "ppt_workflow\\assets\\ppt-effects",
+      "extractSubdir": "effects",
+      "registerSkillAllowed": false
     }
   },
   "optionalSidecars": {

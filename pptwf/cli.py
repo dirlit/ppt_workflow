@@ -16,9 +16,9 @@ from pptwf.distiller import distill_effect_recipe
 from pptwf.engine_manim import ManimEngine
 from pptwf.engine_officecli import OfficeCliEngine
 from pptwf.engine_pptmaster import PptMasterEngine, blend_ref_styles, write_style_blend_json
-from pptwf.errors import InvalidPptxError, PptwfError
+from pptwf.errors import EngineMissingError, InvalidPptxError, PptwfError
 from pptwf.ooxml_graft import graft_slides_raw_zip
-from pptwf.paths import default_local_app_data, resolve_from_env_mapping
+from pptwf.paths import default_local_app_data, resolve_effect_dir, resolve_from_env_mapping
 from pptwf.pipeline import ingest_assets, run_four_stage_pipeline, sync_manifest_from_deck
 from pptwf.preflight import run_preflight
 from pptwf.visual_qa import run_visual_qa
@@ -103,11 +103,22 @@ def _build_parser() -> argparse.ArgumentParser:
 
 def _cmd_ingest(files: Sequence[Path]) -> int:
     plan = ingest_assets(files)
+    paths = resolve_from_env_mapping(_REPO_ROOT, os.environ)
+    resolved_effects: dict[str, str] = {}
+    missing_effects: list[str] = []
+    if paths.ppt_effects_dir is not None and paths.ppt_effects_dir.is_dir():
+        for eid in plan.recommended_effects:
+            try:
+                resolved_effects[eid] = str(resolve_effect_dir(paths.ppt_effects_dir, eid))
+            except EngineMissingError:
+                missing_effects.append(eid)
     payload = {
         "has_photos": plan.has_photos,
         "has_3d_models": plan.has_3d_models,
         "use_vector_opening": plan.use_vector_opening,
         "recommended_effects": list(plan.recommended_effects),
+        "resolved_effect_dirs": resolved_effects,
+        "missing_effects": missing_effects,
         "routing_steps": list(plan.routing_steps),
         "doc_sources": [str(p) for p in plan.doc_sources],
         "reference_pptx": [str(p) for p in plan.reference_pptx],

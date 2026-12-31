@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import platform
+import re
 import sys
 from pathlib import Path
 from typing import Mapping
@@ -166,3 +167,22 @@ def resolve_from_env_mapping(
         platform_name=platform_name,
         machine=machine,
     )
+
+
+def resolve_effect_dir(effects_root: Path | None, effect_id: str) -> Path:
+    """Resolve ASCII alias or numeric prefix (e.g. '016_sweep_glow') to real effect dir."""
+    if effects_root is None or not effects_root.is_dir():
+        raise EngineMissingError(f"Effects root not found for effect '{effect_id}': {effects_root}")
+    search_roots = [p for p in (effects_root / "effects", effects_root) if p.is_dir()]
+    for base in search_roots:
+        exact = base / effect_id
+        if exact.is_dir():
+            return exact
+    match = re.match(r"^(\d+)_", effect_id.strip())
+    prefix = f"{match.group(1)}_" if match else ""
+    if prefix:
+        for base in search_roots:
+            hits = sorted(d for d in base.iterdir() if d.is_dir() and d.name.startswith(prefix))
+            if hits:
+                return hits[0]
+    raise EngineMissingError(f"Effect recipe '{effect_id}' not found under {effects_root}")

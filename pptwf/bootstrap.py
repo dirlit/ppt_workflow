@@ -6,6 +6,7 @@ import importlib.util
 import shutil
 import subprocess
 import sys
+import tempfile
 import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
@@ -129,14 +130,6 @@ def _clone_repo(
         raise EngineMissingError(f"Failed to clone {label}: {detail}")
 
 
-def _strip_effects_skill_md(effects_dir: Path) -> None:
-    if not effects_dir.is_dir():
-        return
-    for entry in effects_dir.iterdir():
-        if entry.is_file() and entry.name.lower() == "skill.md":
-            entry.unlink()
-
-
 def _count_effect_recipes(effects_dir: Path | None) -> int:
     if effects_dir is None or not effects_dir.is_dir():
         return 0
@@ -163,12 +156,39 @@ def _check_optional_tools(paths: EnginePaths, which_fn: WhichFn) -> dict[str, di
     }
 
 
-def _read_ppt_master_ref(lock_data: dict[str, object]) -> str:
+def _read_engine_field(lock_data: dict[str, object], engine_key: str, field: str) -> str:
     engines = lock_data.get("engines")
     if not isinstance(engines, dict):
         return ""
-    pm = engines.get("pptMaster")
-    return str(pm.get("version") or "").strip() if isinstance(pm, dict) else ""
+    entry = engines.get(engine_key)
+    return str(entry.get(field) or "").strip() if isinstance(entry, dict) else ""
+
+
+def _run_git_step(cmd: Sequence[str], cwd: Path, git_runner: GitRunnerFn, label: str) -> None:
+    proc = git_runner(tuple(cmd), cwd)
+    if proc.returncode != 0:
+        detail = proc.stderr.strip() or proc.stdout.strip()
+        raise EngineMissingError(f"Git step failed for {label}: {detail}")
+
+
+def _export_effects_recipes(dest: Path, git_runner: GitRunnerFn, commit: str) -> None:
+    """Export only effects/ from ppt-effects at pinned commit (no dirty .git, no upstream SKILL.md)."""
+    with tempfile.TemporaryDirectory(prefix="pptwf_effects_", ignore_cleanup_errors=True) as tmp:
+        stage_repo = Path(tmp) / "repo"
+        if commit:
+            stage_repo.mkdir(parents=True, exist_ok=True)
+            _run_git_step(("git", "init"), stage_repo, git_runner, "ppt-effects")
+            _run_git_step(("git", "fetch", "--depth", "1", _PPT_EFFECTS_REPO, commit), stage_repo, git_runner, "ppt-effects")
+            _run_git_step(("git", "checkout", "FETCH_HEAD"), stage_repo, git_runner, "ppt-effects")
+        else:
+            _clone_repo(_PPT_EFFECTS_REPO, stage_repo, git_runner, "ppt-effects")
+        src_effects = stage_repo / "effects"
+        if not src_effects.is_dir():
+            raise EngineMissingError(f"Cloned ppt-effects missing effects/ directory: {stage_repo}")
+        dest.mkdir(parents=True, exist_ok=True)
+        shutil.copytree(src_effects, dest / "effects", dirs_exist_ok=True)
+        if commit:
+            (dest / ".pinned_commit").write_text(commit + "\n", encoding="utf-8")
 
 
 def _run_install_steps(
@@ -186,13 +206,11 @@ def _run_install_steps(
     if cli_action:
         actions.append(cli_action)
     if paths.ppt_master_dir is not None and not paths.ppt_master_dir.is_dir():
-        _clone_repo(_PPT_MASTER_REPO, paths.ppt_master_dir, git_runner, "ppt-master", ref=_read_ppt_master_ref(lock_data))
+        _clone_repo(_PPT_MASTER_REPO, paths.ppt_master_dir, git_runner, "ppt-master", ref=_read_engine_field(lock_data, "pptMaster", "version"))
         actions.append("cloned_ppt_master")
-    if with_effects and paths.ppt_effects_dir is not None:
-        if not paths.ppt_effects_dir.is_dir():
-            _clone_repo(_PPT_EFFECTS_REPO, paths.ppt_effects_dir, git_runner, "ppt-effects")
-            actions.append("cloned_ppt_effects")
-        _strip_effects_skill_md(paths.ppt_effects_dir)
+    if with_effects and paths.ppt_effects_dir is not None and not paths.ppt_effects_dir.is_dir():
+        _export_effects_recipes(paths.ppt_effects_dir, git_runner, _read_engine_field(lock_data, "pptEffects", "commit"))
+        actions.append("exported_ppt_effects")
     return actions
 
 

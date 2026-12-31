@@ -135,6 +135,8 @@ class ManimEngine:
         if target_kind.strip().lower() in _FORBIDDEN_MORPH_TARGETS:
             raise PolicyViolationError(f"Cannot attach !! Morph anchors to {target_kind!r}")
 
+        out_dir = out_dir.resolve()
+        script_path = script_path.resolve() if script_path is not None else None
         out_dir.mkdir(parents=True, exist_ok=True)
         available, reason = self.check_environment()
         if not available:

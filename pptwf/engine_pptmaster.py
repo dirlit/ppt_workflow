@@ -99,6 +99,7 @@ class PptMasterEngine:
         quick_generate: bool = True,
     ) -> PptMasterResult:
         """Run ppt-master final SVG quality checker to generate export receipt."""
+        project_dir = project_dir.resolve()
         args = [str(project_dir), "--canonical-authoring", "--stage", "final", "--receipt", "json"]
         if quick_generate:
             args.insert(1, "--quick-generate")
@@ -117,6 +118,7 @@ class PptMasterEngine:
         primary_language: str = "zh-CN",
     ) -> PptMasterResult:
         """Compile SVG project directory to native DrawingML PPTX via ppt-master."""
+        project_dir, output_pptx = project_dir.resolve(), output_pptx.resolve()
         use_quick = (not (project_dir / "spec_lock.md").is_file()) if quick_generate is None else quick_generate
         if use_quick:
             self.check_svg_quality(project_dir, quick_generate=True)
@@ -133,6 +135,7 @@ class PptMasterEngine:
 
     def clone_reference(self, reference_pptx: Path, output_dir: Path) -> PptMasterResult:
         """Extract reference template structure to SVG via ppt-master without mutating source."""
+        reference_pptx, output_dir = reference_pptx.resolve(), output_dir.resolve()
         return self._run_tool(
             "pptx_to_svg.py",
             [str(reference_pptx), "-o", str(output_dir)],
@@ -141,10 +144,12 @@ class PptMasterEngine:
 
     def validate_opc(self, pptx_path: Path) -> PptMasterResult:
         """Run ppt-master OPC package structural validation."""
+        pptx_path = pptx_path.resolve()
         return self._run_tool("pptx_opc_validation.py", [str(pptx_path)], output_path=pptx_path)
 
     def apply_style_blend(self, plan: MultiRefStylePlan, project_dir: Path, output_pptx: Path) -> PptMasterResult:
         """Serialize MultiRefStylePlan to style_blend.json and invoke ppt-master compile."""
+        project_dir, output_pptx = project_dir.resolve(), output_pptx.resolve()
         project_dir.mkdir(parents=True, exist_ok=True)
         write_style_blend_json(plan, project_dir / "style_blend.json")
         return self.svg_to_pptx(project_dir, output_pptx)

@@ -22,7 +22,7 @@ from pptwf.paths import default_local_app_data, resolve_effect_dir, resolve_from
 from pptwf.pipeline import ingest_assets, run_four_stage_pipeline, sync_manifest_from_deck
 from pptwf.preflight import run_preflight
 from pptwf.visual_qa import run_visual_qa
-from pptwf.workspace import create_snapshot, init_stream_workspace, load_manifest, rollback_deck
+from pptwf.workspace import create_snapshot, init_stream_workspace, load_manifest, rollback_deck, unlock_slides
 
 _REPO_ROOT = Path(__file__).resolve().parent.parent
 
@@ -98,6 +98,11 @@ def _build_parser() -> argparse.ArgumentParser:
     p_grf.add_argument("--source-slide", type=int, required=True)
     p_grf.add_argument("--target-slide", type=int, required=True)
 
+    p_unl = sub.add_parser("unlock", help="Explicitly unlock manual-locked slides and refresh hashes")
+    _add_ws_args(p_unl)
+    p_unl.add_argument("--slides", nargs="+", type=int, required=True)
+    p_unl.add_argument("--owner", choices=("ppt-master", "effect-transplant", "officecli"), default="ppt-master")
+
     _register_extra_subparsers(sub)
     return parser
 
@@ -163,7 +168,11 @@ def _cmd_build(args: argparse.Namespace) -> int:
     )
     out = {"deck_pptx": str(res.deck_pptx), "slides": len(res.manifest.slides), "live_status": res.qa.live_status}
     print(json.dumps(out, ensure_ascii=False, indent=2))
-    return 0 if res.qa.preflight.passed else 1
+    if not res.qa.preflight.passed:
+        return 1
+    if (args.hero_slides or args.live_reload is not None) and res.qa.live_status != "VERIFIED":
+        return 2
+    return 0
 
 
 def _cmd_graft(args: argparse.Namespace) -> int:
@@ -229,6 +238,8 @@ def _cmd_distill(args: argparse.Namespace) -> int:
         "verify_status": res.verify_status,
     }
     print(json.dumps(out, ensure_ascii=False, indent=2))
+    if args.smoke_live and not res.verified:
+        return 2
     return 0
 
 
@@ -266,6 +277,14 @@ def _cmd_setup(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_unlock(args: argparse.Namespace) -> int:
+    cfg = init_stream_workspace(args.workspaces_root, args.stream, args.deck_id)
+    manifest = unlock_slides(cfg, args.slides, owner=args.owner)
+    out = {"deck_pptx": str(cfg.deck_pptx), "unlocked_slides": sorted(set(args.slides)), "owner": args.owner, "total_slides": len(manifest.slides)}
+    print(json.dumps(out, ensure_ascii=False, indent=2))
+    return 0
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     """Run pptwf CLI and return process exit code."""
     parser = _build_parser()
@@ -277,6 +296,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             "preflight": lambda: _cmd_preflight(args.pptx, args.max_seconds, args.with_officecli),
             "build": lambda: _cmd_build(args),
             "graft": lambda: _cmd_graft(args),
+            "unlock": lambda: _cmd_unlock(args),
             "qa": lambda: _cmd_qa(args),
             "reload": lambda: _cmd_reload(args),
             "rollback": lambda: _cmd_rollback(args.workspaces_root, args.stream, args.deck_id, args.snapshot),

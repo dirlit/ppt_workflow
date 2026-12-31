@@ -36,7 +36,12 @@ class OfficeCliResult:
 
 
 def _default_runner(cmd: Sequence[str], cwd: Path) -> subprocess.CompletedProcess[str]:
-    env = {**os.environ, "OFFICECLI_SKIP_UPDATE": "1", "OFFICECLI_NO_AUTO_RESIDENT": "1"}
+    env = {
+        **os.environ,
+        "OFFICECLI_SKIP_UPDATE": "1",
+        "OFFICECLI_NO_AUTO_RESIDENT": "1",
+        "DOTNET_SYSTEM_GLOBALIZATION_INVARIANT": os.environ.get("DOTNET_SYSTEM_GLOBALIZATION_INVARIANT", "1"),
+    }
     return subprocess.run(
         list(cmd),
         cwd=str(cwd),
@@ -102,10 +107,12 @@ class OfficeCliEngine:
 
     def close(self, pptx_path: Path) -> OfficeCliResult:
         """Flush and release any OfficeCLI background resident for pptx_path."""
+        pptx_path = pptx_path.resolve()
         return self._exec("close", [str(pptx_path)], pptx_path.parent)
 
     def validate(self, pptx_path: Path) -> OfficeCliResult:
         """Run OfficeCLI offline OOXML schema validation and release any resident handle."""
+        pptx_path = pptx_path.resolve()
         try:
             return self._exec("validate", [str(pptx_path)], pptx_path.parent)
         finally:
@@ -122,6 +129,7 @@ class OfficeCliEngine:
         box_cm: tuple[float, float, float, float] = (10.0, 4.0, 10.0, 9.0),
     ) -> OfficeCliResult:
         """Insert native .glb 3D model, flush resident, and tag !!wf3d_<id> for Morph."""
+        pptx_path, glb_path = pptx_path.resolve(), glb_path.resolve()
         rx, ry, rz = rot_xyz
         x_cm, y_cm, w_cm, h_cm = box_cm
         args = [
@@ -156,6 +164,7 @@ class OfficeCliEngine:
         box_cm: tuple[float, float, float, float] = (18.0, 5.0, 8.0, 4.5),
     ) -> OfficeCliResult:
         """Insert a native Slide Zoom navigation tile using verified target= prop."""
+        pptx_path = pptx_path.resolve()
         x_cm, y_cm, w_cm, h_cm = box_cm
         args = [
             str(pptx_path),
@@ -187,6 +196,7 @@ class OfficeCliEngine:
         duration_ms: int = 500,
     ) -> OfficeCliResult:
         """Apply native chartBuild=series reveal animation on an embedded Excel chart."""
+        pptx_path = pptx_path.resolve()
         args = [
             str(pptx_path),
             f"/slide[{slide_index}]/chart[{chart_index}]",
@@ -216,6 +226,7 @@ class OfficeCliEngine:
         manifest: DeckManifest | None = None,
     ) -> OfficeCliResult:
         """Set slide transition while hard-blocking morph on protected slides."""
+        pptx_path = pptx_path.resolve()
         if manifest is not None and transition.strip().lower().startswith("morph"):
             _assert_morph_allowed(manifest, slide_index)
         args = [

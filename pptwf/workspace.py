@@ -8,9 +8,11 @@ import shutil
 import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Sequence
 
 from pptwf.errors import InvalidPptxError
-from pptwf.models import DeckManifest, SlideEntry, SnapshotRecord, StreamConfig, StreamKind
+from pptwf.models import DeckManifest, MotionOwner, SlideEntry, SnapshotRecord, StreamConfig, StreamKind
+from pptwf.ooxml_graft import fingerprint_pptx
 from pptwf.paths import sha256_file
 
 VALID_STREAMS: frozenset[str] = frozenset({"research", "competition", "template"})
@@ -135,6 +137,48 @@ def rollback_deck(config: StreamConfig, snapshot_path: Path | None = None) -> Sn
         created_at=datetime.now(timezone.utc).isoformat(),
         reason="rollback",
     )
+
+
+_UNLOCK_OWNERS: frozenset[str] = frozenset({"ppt-master", "effect-transplant", "officecli"})
+
+
+def unlock_slides(
+    config: StreamConfig,
+    slide_indices: Sequence[int],
+    *,
+    owner: MotionOwner = "ppt-master",
+) -> DeckManifest:
+    """Explicitly unlock manual-locked slides, restore owner, and refresh canonical hashes."""
+    if owner not in _UNLOCK_OWNERS:
+        raise ValueError(f"Invalid unlock owner (cannot be manual-locked): {owner!r}")
+    if not config.deck_pptx.is_file() or not config.manifest_path.is_file():
+        raise InvalidPptxError("Both deck.pptx and deck.manifest.json must exist to unlock slides")
+    targets = set(slide_indices)
+    if not targets:
+        raise ValueError("At least one slide index is required to unlock")
+    manifest = load_manifest(config.manifest_path)
+    live = {fp.slide_index: fp for fp in fingerprint_pptx(config.deck_pptx)}
+    known = {entry.slide_index for entry in manifest.slides}
+    missing = sorted(targets - (known & set(live)))
+    if missing:
+        raise InvalidPptxError(f"Slide indices not found in deck/manifest: {missing}")
+    updated = tuple(
+        SlideEntry(
+            slide_index=entry.slide_index,
+            slide_part=live[entry.slide_index].slide_part,
+            motion_owner=owner,
+            xml_sha256=live[entry.slide_index].xml_sha256,
+            timing_sha256=live[entry.slide_index].timing_sha256,
+            layout_mode=entry.layout_mode,
+            notes=entry.notes,
+        )
+        if entry.slide_index in targets
+        else entry
+        for entry in manifest.slides
+    )
+    new_manifest = DeckManifest(manifest.schema_version, manifest.stream, manifest.deck_id, updated)
+    save_manifest(config.manifest_path, new_manifest)
+    return new_manifest
 
 
 def _atomic_write_bytes(target: Path, data: bytes) -> None:

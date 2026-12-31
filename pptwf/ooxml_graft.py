@@ -11,10 +11,12 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Mapping
 
+import xml.etree.ElementTree as _STD_ET
+
 try:
     from lxml import etree as ET
 except ImportError:
-    import xml.etree.ElementTree as ET  # type: ignore[no-redef]
+    ET = _STD_ET  # type: ignore[assignment]
 
 from pptwf.errors import InvalidPptxError, ManualLockError
 from pptwf.models import DeckManifest, SlideEntry
@@ -62,8 +64,40 @@ class SlideFingerprint:
     timing_sha256: str
 
 
+_XML_SPACE_ATTR = "{http://www.w3.org/XML/1998/namespace}space"
+_TEXT_PRESERVE_TAGS = frozenset({
+    "http://schemas.openxmlformats.org/drawingml/2006/main}t",
+    "http://schemas.openxmlformats.org/drawingml/2006/main}fld",
+})
+
+
 def _sha256_bytes(payload: bytes) -> str:
     return hashlib.sha256(payload).hexdigest()
+
+
+def _strip_structural_whitespace(root: ET.Element) -> None:
+    for el in root.iter():
+        if el.tail is not None and not el.tail.strip():
+            el.tail = None
+        preserve = el.attrib.get(_XML_SPACE_ATTR) == "preserve" or any(el.tag.endswith(s) for s in _TEXT_PRESERVE_TAGS)
+        if not preserve and el.text is not None and not el.text.strip():
+            el.text = None
+
+
+def _serialize_c14n(elem: ET.Element) -> bytes:
+    _strip_structural_whitespace(elem)
+    if hasattr(ET, "LxmlError"):
+        return ET.tostring(elem, method="c14n")
+    return _STD_ET.canonicalize(ET.tostring(elem, encoding="unicode")).encode("utf-8")
+
+
+def canonicalize_slide_xml(xml_bytes: bytes) -> bytes:
+    """Canonicalize slide XML while preserving real text nodes (<a:t>/<a:fld>) verbatim."""
+    try:
+        root = ET.fromstring(xml_bytes)
+    except ET.ParseError as exc:
+        raise InvalidPptxError(f"Invalid slide XML: {exc}") from exc
+    return _serialize_c14n(root)
 
 
 def extract_timing_bytes(slide_xml: bytes) -> bytes:
@@ -75,11 +109,11 @@ def extract_timing_bytes(slide_xml: bytes) -> bytes:
     timing = root.find(f"{{{_NS_P}}}timing")
     if timing is None:
         return b""
-    return ET.tostring(timing, encoding="utf-8")
+    return _serialize_c14n(timing)
 
 
 def fingerprint_pptx(pptx_path: Path) -> tuple[SlideFingerprint, ...]:
-    """Compute per-slide raw XML and <p:timing> SHA-256 fingerprints."""
+    """Compute per-slide semantically canonical XML and <p:timing> SHA-256 fingerprints."""
     if not pptx_path.is_file():
         raise InvalidPptxError(f"PPTX not found: {pptx_path}")
     results: list[SlideFingerprint] = []
@@ -91,7 +125,7 @@ def fingerprint_pptx(pptx_path: Path) -> tuple[SlideFingerprint, ...]:
                     SlideFingerprint(
                         slide_index=idx,
                         slide_part=part,
-                        xml_sha256=_sha256_bytes(raw),
+                        xml_sha256=_sha256_bytes(canonicalize_slide_xml(raw)),
                         timing_sha256=_sha256_bytes(extract_timing_bytes(raw)),
                     )
                 )

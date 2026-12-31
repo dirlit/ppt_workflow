@@ -106,28 +106,35 @@ class SmartArtEngine:
 
     def list_layouts(self, pptx_path: Path) -> SmartArtResult:
         """List available native PowerPoint SmartArt layouts."""
-        return self.run_action("list-layouts", [str(pptx_path)], cwd=pptx_path.parent)
+        p = pptx_path.resolve()
+        return self.run_action("list-layouts", [str(p)], cwd=p.parent)
 
     def add_smartart(self, pptx_path: Path, slide_index: int, layout: str) -> SmartArtResult:
         """Add a native SmartArt graphic to a slide."""
-        return self.run_action("add", [str(pptx_path), "--slide", str(slide_index), "--layout", layout], cwd=pptx_path.parent)
+        p = pptx_path.resolve()
+        return self.run_action("add", [str(p), "--slide", str(slide_index), "--layout", layout], cwd=p.parent)
 
     def add_node(self, pptx_path: Path, slide_index: int, shape_name: str, text: str) -> SmartArtResult:
         """Add a node to an existing SmartArt graphic."""
-        return self.run_action("add-node", [str(pptx_path), "--slide", str(slide_index), "--shape", shape_name, "--text", text], cwd=pptx_path.parent)
+        p = pptx_path.resolve()
+        return self.run_action("add-node", [str(p), "--slide", str(slide_index), "--shape", shape_name, "--text", text], cwd=p.parent)
 
     def remove_node(self, pptx_path: Path, slide_index: int, shape_name: str, node_index: int) -> SmartArtResult:
         """Remove a node from an existing SmartArt graphic."""
-        return self.run_action("remove-node", [str(pptx_path), "--slide", str(slide_index), "--shape", shape_name, "--index", str(node_index)], cwd=pptx_path.parent)
+        p = pptx_path.resolve()
+        return self.run_action("remove-node", [str(p), "--slide", str(slide_index), "--shape", shape_name, "--index", str(node_index)], cwd=p.parent)
 
     def set_text(self, pptx_path: Path, slide_index: int, shape_name: str, node_index: int, text: str) -> SmartArtResult:
         """Update text of a SmartArt node."""
-        return self.run_action("set-text", [str(pptx_path), "--slide", str(slide_index), "--shape", shape_name, "--index", str(node_index), "--text", text], cwd=pptx_path.parent)
+        p = pptx_path.resolve()
+        return self.run_action("set-text", [str(p), "--slide", str(slide_index), "--shape", shape_name, "--index", str(node_index), "--text", text], cwd=p.parent)
 
     def change_layout(self, pptx_path: Path, slide_index: int, shape_name: str, layout: str) -> SmartArtResult:
         """Switch layout of an existing SmartArt graphic."""
-        return self.run_action("change-layout", [str(pptx_path), "--slide", str(slide_index), "--shape", shape_name, "--layout", layout], cwd=pptx_path.parent)
+        p = pptx_path.resolve()
+        return self.run_action("change-layout", [str(p), "--slide", str(slide_index), "--shape", shape_name, "--layout", layout], cwd=p.parent)
 
     def list_nodes(self, pptx_path: Path, slide_index: int, shape_name: str) -> SmartArtResult:
         """List all nodes inside an existing SmartArt graphic."""
-        return self.run_action("list-nodes", [str(pptx_path), "--slide", str(slide_index), "--shape", shape_name], cwd=pptx_path.parent)
+        p = pptx_path.resolve()
+        return self.run_action("list-nodes", [str(p), "--slide", str(slide_index), "--shape", shape_name], cwd=p.parent)

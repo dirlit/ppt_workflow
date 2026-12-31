@@ -16,6 +16,7 @@ except ImportError:
     import xml.etree.ElementTree as ET  # type: ignore[no-redef]
 
 from pptwf.errors import InvalidPptxError
+from pptwf.master_clone import clone_isolated_layout_chain
 from pptwf.models import TransplantSpec
 
 _NS_P = "http://schemas.openxmlformats.org/presentationml/2006/main"
@@ -26,10 +27,8 @@ _NS_CT = "http://schemas.openxmlformats.org/package/2006/content-types"
 
 _SLIDE_REL_TYPE = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide"
 _LAYOUT_REL_TYPE = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideLayout"
-_MASTER_REL_TYPE = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideMaster"
 _NOTES_REL_TYPE = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/notesSlide"
 _SLIDE_CT = "application/vnd.openxmlformats-officedocument.presentationml.slide+xml"
-_LAYOUT_CT = "application/vnd.openxmlformats-officedocument.presentationml.slideLayout+xml"
 
 _SLIDE_NUM_RE = re.compile(r"^ppt/slides/slide(\d+)\.xml$")
 _LAYOUT_NUM_RE = re.compile(r"^ppt/slideLayouts/slideLayout(\d+)\.xml$")
@@ -38,11 +37,6 @@ _RID_NUM_RE = re.compile(r"^rId(\d+)$")
 _EXT_MIME: Mapping[str, str] = {
     "png": "image/png", "jpg": "image/jpeg", "jpeg": "image/jpeg", "svg": "image/svg+xml",
     "wav": "audio/wav", "mp3": "audio/mpeg", "mp4": "video/mp4", "glb": "model/gltf-binary",
-}
-_OVERRIDE_CLR_MAP: Mapping[str, str] = {
-    "bg1": "lt1", "tx1": "dk1", "bg2": "lt2", "tx2": "dk2", "accent1": "accent1", "accent2": "accent2",
-    "accent3": "accent3", "accent4": "accent4", "accent5": "accent5", "accent6": "accent6",
-    "hlink": "hlink", "folHlink": "folHlink",
 }
 
 
@@ -191,78 +185,10 @@ def _first_existing_layout(parts: Mapping[str, bytes]) -> str:
 def _resolve_layout_target(
     z_src: zipfile.ZipFile, parts: dict[str, bytes], src_target: str, layout_mode: str, slide_root: ET.Element,
 ) -> str:
-    """Bind target's theme layout or clone + register an isolated slideLayout."""
+    """Bind target's theme layout or clone full isolated slideLayout->slideMaster->theme."""
     if layout_mode == "theme_bound":
         return _first_existing_layout(parts)
-    resolved_src = posixpath.normpath(posixpath.join("ppt/slides", src_target))
-    layout_idx = _next_index(parts.keys(), _LAYOUT_NUM_RE)
-    new_layout = f"ppt/slideLayouts/slideLayout{layout_idx}.xml"
-    parts[new_layout] = _clone_layout_xml(z_src, resolved_src)
-    parts[f"ppt/slideLayouts/_rels/slideLayout{layout_idx}.xml.rels"] = _clone_layout_rels(z_src, parts, resolved_src, layout_idx)
-    _register_layout_in_master(parts, layout_idx)
-    _ensure_content_types(parts, new_layout, _LAYOUT_CT)
-    _ensure_override_clr_map(slide_root)
-    return f"../slideLayouts/slideLayout{layout_idx}.xml"
-
-
-def _clone_layout_xml(z_src: zipfile.ZipFile, resolved_src: str) -> bytes:
-    if resolved_src in z_src.namelist():
-        return z_src.read(resolved_src)
-    return (
-        f'<p:sldLayout xmlns:p="{_NS_P}" xmlns:a="{_NS_A}" type="blank">'
-        '<p:cSld><p:spTree><p:nvGrpSpPr><p:cNvPr id="1" name=""/>'
-        "<p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr/></p:spTree></p:cSld></p:sldLayout>"
-    ).encode("utf-8")
-
-
-def _clone_layout_rels(z_src: zipfile.ZipFile, parts: dict[str, bytes], resolved_src: str, layout_idx: int) -> bytes:
-    rels_root = ET.Element(f"{{{_NS_REL}}}Relationships")
-    ET.SubElement(rels_root, f"{{{_NS_REL}}}Relationship", {"Id": "rId1", "Type": _MASTER_REL_TYPE, "Target": "../slideMasters/slideMaster1.xml"})
-    src_rels_key = f"ppt/slideLayouts/_rels/{posixpath.basename(resolved_src)}.rels"
-    if src_rels_key not in z_src.namelist():
-        return ET.tostring(rels_root, encoding="utf-8", xml_declaration=True)
-    src_rels = ET.fromstring(z_src.read(src_rels_key))
-    seq = 2
-    for rel in src_rels.findall(f"{{{_NS_REL}}}Relationship"):
-        if rel.attrib.get("Type") == _MASTER_REL_TYPE:
-            continue
-        tgt = _copy_related_part(z_src, parts, rel.attrib["Target"], layout_idx, seq, base_dir="ppt/slideLayouts")
-        ET.SubElement(rels_root, f"{{{_NS_REL}}}Relationship", {"Id": rel.attrib["Id"], "Type": rel.attrib["Type"], "Target": tgt})
-        seq += 1
-    return ET.tostring(rels_root, encoding="utf-8", xml_declaration=True)
-
-
-def _register_layout_in_master(parts: dict[str, bytes], layout_idx: int) -> None:
-    """Register cloned slideLayout in slideMaster1.xml + _rels so PowerPoint never repairs."""
-    m_xml_key = "ppt/slideMasters/slideMaster1.xml"
-    m_rel_key = "ppt/slideMasters/_rels/slideMaster1.xml.rels"
-    if m_xml_key not in parts or m_rel_key not in parts:
-        return
-    m_rels = ET.fromstring(parts[m_rel_key])
-    max_rid = max((int(m.group(1)) for r in m_rels.findall(f"{{{_NS_REL}}}Relationship") if (m := _RID_NUM_RE.match(r.attrib.get("Id", "")))), default=0)
-    new_rid = f"rId{max_rid + 1}"
-    ET.SubElement(m_rels, f"{{{_NS_REL}}}Relationship", {"Id": new_rid, "Type": _LAYOUT_REL_TYPE, "Target": f"../slideLayouts/slideLayout{layout_idx}.xml"})
-    parts[m_rel_key] = ET.tostring(m_rels, encoding="utf-8", xml_declaration=True)
-
-    m_root = ET.fromstring(parts[m_xml_key])
-    lst = m_root.find(f"{{{_NS_P}}}sldLayoutIdLst")
-    if lst is None:
-        return
-    max_lid = max((int(el.attrib.get("id", "2147483648")) for el in lst.findall(f"{{{_NS_P}}}sldLayoutId")), default=2147483648)
-    ET.SubElement(lst, f"{{{_NS_P}}}sldLayoutId", {"id": str(max_lid + 1), f"{{{_NS_R}}}id": new_rid})
-    parts[m_xml_key] = ET.tostring(m_root, encoding="utf-8", xml_declaration=True)
-
-
-def _ensure_override_clr_map(slide_root: ET.Element) -> None:
-    """Insert <p:clrMapOvr><a:overrideClrMapping .../></p:clrMapOvr> right after <p:cSld>."""
-    existing = slide_root.find(f"{{{_NS_P}}}clrMapOvr")
-    if existing is not None:
-        slide_root.remove(existing)
-    ovr = ET.Element(f"{{{_NS_P}}}clrMapOvr")
-    ET.SubElement(ovr, f"{{{_NS_A}}}overrideClrMapping", dict(_OVERRIDE_CLR_MAP))
-    csld = slide_root.find(f"{{{_NS_P}}}cSld")
-    insert_pos = (list(slide_root).index(csld) + 1) if csld is not None else 0
-    slide_root.insert(insert_pos, ovr)
+    return clone_isolated_layout_chain(z_src, parts, src_target, slide_root)
 
 
 def _copy_related_part(

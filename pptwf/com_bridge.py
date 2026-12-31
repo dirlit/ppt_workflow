@@ -194,6 +194,7 @@ class PowerPointComBridge:
 
     def hot_reload(self, deck_pptx: Path, staged_pptx: Path, *, goto_slide: int | None = None) -> ComSessionResult:
         """Safely swap deck_pptx if user has no unsaved edits, then reopen at previous slide."""
+        deck_pptx, staged_pptx = deck_pptx.resolve(), staged_pptx.resolve()
         with self._session() as (app, self_started, did_quit):
             existing = _find_open_presentation(app, deck_pptx)
             target_slide = goto_slide
@@ -212,6 +213,7 @@ class PowerPointComBridge:
         self, deck_pptx: Path, out_dir: Path, *, width: int = 1920, height: int = 1080,
     ) -> tuple[tuple[Path, ...], ComSessionResult]:
         """Export slides via Shadow-Copy headless open; retry non-activating window on black frame."""
+        deck_pptx, out_dir = deck_pptx.resolve(), out_dir.resolve()
         out_dir.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(prefix="pptwf_shadow_") as tmp:
             shadow = Path(tmp) / deck_pptx.name
@@ -247,14 +249,10 @@ class PowerPointComBridge:
         return _collect_unique_pngs(out_dir)
 
     def export_video_slice(
-        self,
-        slice_pptx: Path,
-        output_mp4: Path,
-        *,
-        timeout_sec: float = 60.0,
-        poll_interval: float = 0.25,
+        self, slice_pptx: Path, output_mp4: Path, *, timeout_sec: float = 60.0, poll_interval: float = 0.25,
     ) -> ComSessionResult:
         """Export 1-4 slide slice to MP4 via CreateVideo; retry non-activating window on black video."""
+        slice_pptx, output_mp4 = slice_pptx.resolve(), output_mp4.resolve()
         output_mp4.parent.mkdir(parents=True, exist_ok=True)
         retried = False
         with self._session() as (app, self_started, did_quit):

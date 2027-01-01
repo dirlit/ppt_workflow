@@ -28,6 +28,7 @@ _NS_C = "http://schemas.openxmlformats.org/drawingml/2006/chart"
 _NS_M = "http://schemas.openxmlformats.org/officeDocument/2006/math"
 _NS_MC = "http://schemas.openxmlformats.org/markup-compatibility/2006"
 _SLIDE_RE = re.compile(r"^ppt/slides/slide(\d+)\.xml$")
+_THEME_RE = re.compile(r"^ppt/theme/theme\d+\.xml$")
 _EMBED_FONT_RE = re.compile(r"^ppt/fonts/[^/]+\.(?:fntdata|otf|ttf|ttc)$", re.I)
 _FONT_TAGS = (f"{{{_NS_A}}}latin", f"{{{_NS_A}}}ea", f"{{{_NS_A}}}cs")
 _HEX6_RE = re.compile(r"^[0-9A-Fa-f]{6}$")
@@ -188,6 +189,13 @@ def _collect_referenced_fonts(roots: Iterable[ET.Element]) -> set[str]:
     return refs
 
 
+def _collect_theme_scheme_fonts(zf: zipfile.ZipFile, refs: set[str]) -> None:
+    for name in [n for n in zf.namelist() if _THEME_RE.match(n)]:
+        root = ET.fromstring(zf.read(name))
+        for scheme in root.findall(f".//{{{_NS_A}}}fontScheme"):
+            _collect_root_fonts(scheme, refs)
+
+
 def _audit_missing_fonts(
     referenced: set[str], embedded: frozenset[str], installed: frozenset[str], issues: list[PreflightIssue]
 ) -> None:
@@ -216,7 +224,9 @@ def _scan_pptx_slides(
                 issues.extend(slide_issues)
                 slide_roots.append(root)
                 total_seconds += slide_sec
-            _audit_missing_fonts(_collect_referenced_fonts(slide_roots), embedded, installed_fonts, issues)
+            refs = _collect_referenced_fonts(slide_roots)
+            _collect_theme_scheme_fonts(zf, refs)
+            _audit_missing_fonts(refs, embedded, installed_fonts, issues)
     except zipfile.BadZipFile as exc:
         raise InvalidPptxError(f"Corrupt PPTX archive: {pptx_path}") from exc
     return round(total_seconds, 2)

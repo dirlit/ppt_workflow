@@ -23,7 +23,7 @@ from pptwf.cli import main as cli_main
 from pptwf.engine_officecli import OfficeCliEngine
 from pptwf.errors import ManualLockError, PolicyViolationError
 from pptwf.ooxml_edit import replace_media, replace_text_across_slides
-from pptwf.ooxml_graft import fingerprint_pptx
+from pptwf.ooxml_graft import fingerprint_pptx, patch_slide_text_inplace
 from pptwf.ooxml_inspect import list_media, list_slide_shapes
 from pptwf.paths import default_local_app_data, resolve_from_env_mapping
 from pptwf.pipeline import sync_manifest_from_deck
@@ -184,7 +184,6 @@ class TestV32Gates(unittest.TestCase):
     def test_nested_group_affine_off_slide_and_path_str_norm(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             deck = _build_nested_group_morph_deck(Path(td) / "nested.pptx")
-            # Pass plain str (not Path) to verify Path() normalization across public APIs
             shapes = list_slide_shapes(str(deck))
             by_name = {s["name"]: s for s in shapes}
             off_sh = by_name["OffTitle"]
@@ -194,7 +193,6 @@ class TestV32Gates(unittest.TestCase):
             self.assertFalse(by_name["SplitTitle"]["off_slide"])
             self.assertTrue(by_name["ExitTitle"]["off_slide"])
             self.assertTrue(by_name["LockedBox"]["locked"])
-            # Also verify fingerprint_pptx and set_slide_transition accept str
             self.assertEqual(len(fingerprint_pptx(str(deck))), 3)
             set_slide_transition(str(deck), 2, "morph", dur_ms=1200)
 
@@ -203,13 +201,11 @@ class TestV32Gates(unittest.TestCase):
             deck = _build_nested_group_morph_deck(Path(td) / "morph_sync.pptx")
             before_sha = hashlib.sha256(deck.read_bytes()).hexdigest()
 
-            # 1. dry_run returns all 3 Morph copies without touching disk
             dry_hits = replace_text_across_slides(str(deck), "2025年工作总结", "2026年战略规划", dry_run=True)
             self.assertEqual(len(dry_hits), 3)
             self.assertEqual({h["slide"] for h in dry_hits}, {1, 2, 3})
             self.assertEqual(hashlib.sha256(deck.read_bytes()).hexdigest(), before_sha)
 
-            # 2. exact match updates all 3 copies including split-run on slide 2, preserving first run's b="1"
             hits = replace_text_across_slides(str(deck), "2025年工作总结", "2026年战略规划", match="exact")
             self.assertEqual(len(hits), 3)
             after_shapes = {s["name"]: s for s in list_slide_shapes(deck)}
@@ -220,13 +216,11 @@ class TestV32Gates(unittest.TestCase):
                 s2_xml = zf.read("ppt/slides/slide2.xml").decode("utf-8")
             self.assertIn('b="1"', s2_xml)
 
-            # 3. substring match updates single <a:t> while preserving sibling run
             sub_hits = replace_text_across_slides(deck, "核心指标", "关键里程碑", slides=[2], match="substring")
             self.assertEqual(len(sub_hits), 1)
             s2_txt = {s["name"]: s["text"] for s in list_slide_shapes(deck, 2)}["SplitTitle"]
             self.assertIn("前缀：关键里程碑说明", s2_txt)
 
-            # 4. fail-fast on locked shape writes zero bytes
             sha_before_lock = hashlib.sha256(deck.read_bytes()).hexdigest()
             with self.assertRaises(ManualLockError):
                 replace_text_across_slides(deck, "LOCKED_TOKEN", "HACKED")
@@ -248,7 +242,6 @@ class TestV32Gates(unittest.TestCase):
             self.assertEqual(len(inv), 1)
             self.assertEqual(inv[0]["bg_slides"], [1, 2, 3])
 
-            # 1. In-place shared replacement: zero media bloat
             res_in = replace_media(str(deck), str(new_png_path), media_part="ppt/media/image1.png")
             self.assertEqual(res_in["mode"], "in_place")
             self.assertEqual(res_in["affected_slides"], [1, 2, 3])
@@ -256,7 +249,6 @@ class TestV32Gates(unittest.TestCase):
                 self.assertEqual(zf.read("ppt/media/image1.png"), new_png)
                 self.assertEqual(len([n for n in zf.namelist() if n.startswith("ppt/media/")]), 1)
 
-            # 2. Isolated clone for slide 2 only: slides 1 & 3 remain on image1.png
             res_iso = replace_media(deck, new_jpg_path, slide_index=2, target="bg")
             self.assertEqual(res_iso["mode"], "isolated_clone")
             inv2 = {m["media_part"]: m for m in list_media(deck)}
@@ -280,7 +272,6 @@ class TestV32Gates(unittest.TestCase):
             missing_msgs = [i.message for i in rep.issues if i.code == "MISSING_FONT"]
             self.assertTrue(any("NonExistentUltraDisplayFont999" in m for m in missing_msgs), f"Got issues: {rep.issues}")
 
-            # Verify paths.py PPTWF_LOCAL_APP_DATA override & USERPROFILE fallback
             override_dir = root / "explicit_override"
             self.assertEqual(default_local_app_data({"PPTWF_LOCAL_APP_DATA": str(override_dir)}), override_dir)
             fake_sandbox = root / "sandbox_local"
@@ -308,12 +299,8 @@ class TestV32Gates(unittest.TestCase):
             with zipfile.ZipFile(cfg.deck_pptx, "r") as zf:
                 before_s2 = zf.read("ppt/slides/slide2.xml")
 
-            # 1. Real CLI ocli-batch rotates shape on slide 1 while isolating slide 2 raw bytes
             cmds_file = Path(td) / "rot.json"
-            cmds_file.write_text(
-                json.dumps([{"command": "set", "path": "/slide[1]/shape[1]", "props": {"rotation": "45"}}]),
-                encoding="utf-8",
-            )
+            cmds_file.write_text(json.dumps([{"command": "set", "path": "/slide[1]/shape[1]", "props": {"rotation": "45"}}]), encoding="utf-8")
             rc, out = _run_cli(["ocli-batch", str(cfg.deck_pptx), str(cmds_file)])
             self.assertEqual(rc, 0, f"ocli-batch failed: {out}")
             with zipfile.ZipFile(cfg.deck_pptx, "r") as zf:
@@ -323,24 +310,15 @@ class TestV32Gates(unittest.TestCase):
             self.assertEqual(m.slides[0].motion_owner, "officecli")
             self.assertEqual(m.slides[1].motion_owner, "ppt-master")
 
-            # 2. Disallowed verb raw-set is rejected before invoking binary
             engine = OfficeCliEngine(paths)
             with self.assertRaises(PolicyViolationError):
                 engine.apply_raw_batch(cfg.deck_pptx, [{"command": "raw-set", "path": "/slide[1]"}])
 
-            # 3. Runtime SHA-256 relaxation: engine accepts existing binary without sidecar.lock hash match
             fake_lock = Path(td) / "sidecar.lock.json"
             fake_lock.write_text(json.dumps({"version": "v0.0.0", "platforms": {}}), encoding="utf-8")
-            relaxed = OfficeCliEngine(
-                paths.__class__(
-                    paths.repo_root, paths.workspaces_root, paths.officecli_bin,
-                    paths.ppt_master_dir, paths.ppt_effects_dir, fake_lock, paths.powerpointcli_bin,
-                )
-            )
-            q_res = relaxed.apply_raw_batch(cfg.deck_pptx, [{"command": "query", "selector": "/slide[1]"}])
-            self.assertEqual(q_res.returncode, 0)
+            relaxed = OfficeCliEngine(paths.__class__(paths.repo_root, paths.workspaces_root, paths.officecli_bin, paths.ppt_master_dir, paths.ppt_effects_dir, fake_lock, paths.powerpointcli_bin))
+            self.assertEqual(relaxed.apply_raw_batch(cfg.deck_pptx, [{"command": "query", "selector": "/slide[1]"}]).returncode, 0)
 
-            # 4. Plan runner supports stage3_batch.commands + replace_text in one atomic run
             plan_res = run_plan({
                 "workspace": {"workspaces_root": str(ws_root), "stream": "template", "deck_id": "v32_ocli"},
                 "steps": [
@@ -350,6 +328,54 @@ class TestV32Gates(unittest.TestCase):
             }, repo_root=REPO_ROOT)
             self.assertTrue(plan_res["ok"])
             self.assertEqual(list_slide_shapes(cfg.deck_pptx, 2)[0]["text"], "Slide 2 Updated")
+
+    def test_v321_graft_blocks_effect_transplant_while_text_edit_allowed(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            ws_root = Path(td) / "workspaces"
+            cfg = init_stream_workspace(ws_root, "template", "v321_graft")
+            src = Path(td) / "src.pptx"
+            for p, txt in ((cfg.deck_pptx, "Effect Original"), (src, "Replacement Slide")):
+                prs = Presentation()
+                tb = prs.slides.add_slide(prs.slide_layouts[6]).shapes.add_textbox(Inches(1), Inches(1), Inches(4), Inches(1))
+                tb.name, tb.text_frame.text = "HeroBox", txt
+                prs.save(p)
+            sync_manifest_from_deck(cfg, transplanted_indices=(1,))
+            rc_blk, blk_out = _run_cli(["graft", "--workspaces-root", str(ws_root), "--stream", "template", "--deck-id", "v321_graft", "--source-pptx", str(src), "--source-slide", "1", "--target-slide", "1"])
+            self.assertNotEqual(rc_blk, 0)
+            self.assertEqual(blk_out.get("error"), "POLICY_VIOLATION")  # type: ignore[union-attr]
+            # patch-text & replace-text still work on effect-transplant slide
+            patch_slide_text_inplace(cfg.deck_pptx, 1, "HeroBox", "Effect Patched", manifest=load_manifest(cfg.manifest_path))
+            sync_manifest_from_deck(cfg, pre_write_manifest=load_manifest(cfg.manifest_path))
+            hits = replace_text_across_slides(cfg.deck_pptx, "Effect Patched", "Effect Replaced", manifest=load_manifest(cfg.manifest_path))
+            self.assertEqual(len(hits), 1)
+            # After unlock, whole-slide graft succeeds
+            rc_u, _ = _run_cli(["unlock", "--workspaces-root", str(ws_root), "--stream", "template", "--deck-id", "v321_graft", "--slides", "1", "--owner", "ppt-master"])
+            self.assertEqual(rc_u, 0)
+            rc_ok, _ = _run_cli(["graft", "--workspaces-root", str(ws_root), "--stream", "template", "--deck-id", "v321_graft", "--source-pptx", str(src), "--source-slide", "1", "--target-slide", "1"])
+            self.assertEqual(rc_ok, 0)
+
+    def test_v321_preflight_audits_theme_font_scheme_latin_ea_cs(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            deck = Path(td) / "theme_fonts.pptx"
+            prs = Presentation()
+            prs.slides.add_slide(prs.slide_layouts[6]).shapes.add_textbox(Inches(1), Inches(1), Inches(3), Inches(1)).text_frame.text = "Theme"
+            prs.save(deck)
+            with zipfile.ZipFile(deck, "r") as zin:
+                items = {n: zin.read(n) for n in zin.namelist()}
+            items["ppt/theme/theme1.xml"] = (
+                f'<a:theme xmlns:a="{_NS_A}" name="T"><a:themeElements><a:fontScheme name="S">'
+                '<a:majorFont><a:latin typeface="MissingThemeLatin999"/><a:ea typeface="MissingThemeEA999"/><a:cs typeface="MissingThemeCS999"/></a:majorFont>'
+                '<a:minorFont><a:latin typeface="Arial"/><a:ea typeface=""/><a:cs typeface=""/></a:minorFont>'
+                '</a:fontScheme></a:themeElements></a:theme>'
+            ).encode("utf-8")
+            with zipfile.ZipFile(deck, "w", compression=zipfile.ZIP_DEFLATED) as zout:
+                for k, v in items.items():
+                    zout.writestr(k, v)
+            rep = run_preflight(deck)
+            self.assertTrue(rep.passed)
+            msgs = " ".join(i.message for i in rep.issues if i.code == "MISSING_FONT")
+            for fn in ("MissingThemeLatin999", "MissingThemeEA999", "MissingThemeCS999"):
+                self.assertIn(fn, msgs)
 
 
 if __name__ == "__main__":

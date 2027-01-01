@@ -16,7 +16,7 @@ try:
 except ImportError:
     ET = _STD_ET  # type: ignore[assignment]
 
-from pptwf.errors import InvalidPptxError, ManualLockError
+from pptwf.errors import InvalidPptxError, ManualLockError, PolicyViolationError
 from pptwf.models import DeckManifest, SlideEntry
 from pptwf.ooxml_inspect import (
     _extract_shape_text,
@@ -159,13 +159,14 @@ def graft_slides_raw_zip(
     *,
     manifest: DeckManifest | None = None,
     output_pptx: Path | str | None = None,
+    allow_effect_transplant: bool = False,
 ) -> Path:
     """Replace only requested slide XML payloads while copying all other ZIP entries verbatim."""
     target = Path(target_pptx)
     if not target.is_file():
         raise InvalidPptxError(f"Target PPTX not found: {target}")
     if manifest is not None:
-        _assert_not_manual_locked(target, manifest, replacements.keys())
+        _assert_not_manual_locked(target, manifest, replacements.keys(), block_effect_transplant=not allow_effect_transplant)
     with zipfile.ZipFile(target, "r") as zf:
         idx_to_part = dict(_ordered_slide_parts(zf))
     part_map = {idx_to_part.get(idx, f"ppt/slides/slide{idx}.xml"): xml for idx, xml in replacements.items()}
@@ -173,12 +174,19 @@ def graft_slides_raw_zip(
     return rewrite_zip_entries_atomic(target, dest, part_map, prefix=".graft_")
 
 
-def _assert_not_manual_locked(pptx_path: Path, manifest: DeckManifest, target_indices: object) -> None:
+def _assert_not_manual_locked(
+    pptx_path: Path, manifest: DeckManifest, target_indices: object, *, block_effect_transplant: bool = False
+) -> None:
     checked = detect_manual_locks(pptx_path, manifest)
-    locked = {s.slide_index for s in checked.slides if s.motion_owner == "manual-locked"}
+    owners = {s.slide_index: s.motion_owner for s in checked.slides}
     for idx in target_indices:  # type: ignore[attr-defined]
-        if idx in locked:
+        owner = owners.get(idx)
+        if owner == "manual-locked":
             raise ManualLockError(f"Slide {idx} is manual-locked; AI overwrite refused to protect user edits")
+        if block_effect_transplant and owner == "effect-transplant":
+            raise PolicyViolationError(
+                f"Slide {idx} is owned by effect-transplant; run 'pptwf unlock --slides {idx}' before whole-slide graft"
+            )
 
 
 def _find_target_shape(root: ET.Element, shape_id_or_name: str | int) -> ET.Element:
@@ -258,4 +266,6 @@ def patch_slide_text_inplace(
         raise ManualLockError(f"Shape {shape_id_or_name!r} on slide {slide_index} is locked via <a:spLocks>/@lock")
     _patch_shape_paragraphs(sp, new_text, shape_id_or_name)
     updated = ET.tostring(root, encoding="utf-8", xml_declaration=True)
-    return graft_slides_raw_zip(target, {slide_index: updated}, manifest=manifest, output_pptx=output_pptx)
+    return graft_slides_raw_zip(
+        target, {slide_index: updated}, manifest=manifest, output_pptx=output_pptx, allow_effect_transplant=True
+    )

@@ -147,7 +147,13 @@ def dispatch_edit_command(args: argparse.Namespace, repo_root: Path) -> int | No
         hits = replace_text_across_slides(
             args.pptx, args.find, args.replace, slides=args.slides, match=args.match, dry_run=args.dry_run
         )
-        return _emit({"deck_pptx": str(args.pptx), "dry_run": args.dry_run, "count": len(hits), "hits": hits})
+        payload: dict[str, Any] = {"deck_pptx": str(args.pptx), "dry_run": args.dry_run, "count": len(hits), "hits": hits}
+        if not hits:
+            payload["hint"] = (
+                "0 matches: multi-line text boxes store each line as a separate <a:p> paragraph; "
+                "run 'pptwf shapes' to inspect single-paragraph text or try --match substring."
+            )
+        return _emit(payload)
     if cmd == "replace-media":
         from pptwf.ooxml_edit import replace_media
 

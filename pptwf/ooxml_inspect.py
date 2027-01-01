@@ -69,11 +69,13 @@ def _slide_size_emu(zf: zipfile.ZipFile) -> tuple[int, int]:
 
 
 def _is_shape_locked(sp: ET.Element) -> bool:
-    """Return True if shape has native <a:spLocks> or @lock marker in name/descr."""
+    """Return True if shape has native <a:spLocks>/<a:picLocks> or @lock marker in name/descr."""
     cnv = sp.find(f".//{{{_NS_P}}}cNvPr")
     if cnv is not None and "@lock" in f"{cnv.attrib.get('name', '')} {cnv.attrib.get('descr', '')}".lower():
         return True
     locks = sp.find(f".//{{{_NS_A}}}spLocks")
+    if locks is None:
+        locks = sp.find(f".//{{{_NS_A}}}picLocks")
     if locks is None:
         return False
     return any(locks.attrib.get(attr, "").lower() in {"1", "true"} for attr in _LOCK_ATTRS)
@@ -148,6 +150,45 @@ def _is_off_slide(abs_box: list[int] | None, sw: int, sh: int) -> bool:
     return (x + cx <= 0) or (y + cy <= 0) or (x >= sw) or (y >= sh)
 
 
+def _build_shape_meta(
+    child: ET.Element,
+    kind: str,
+    idx: int,
+    sw: int,
+    sh: int,
+    group_path: list[str],
+    xstack: list[GroupTransform],
+    parent_rot: float,
+    rels: dict[str, str],
+) -> dict[str, Any] | None:
+    nv_tag = "nvSpPr" if kind == "sp" else "nvPicPr"
+    cnv = child.find(f"./{{{_NS_P}}}{nv_tag}/{{{_NS_P}}}cNvPr")
+    if cnv is None:
+        return None
+    sid, name = cnv.attrib.get("id", ""), cnv.attrib.get("name", "")
+    xfrm = child.find(f"./{{{_NS_P}}}spPr/{{{_NS_A}}}xfrm")
+    box = _apply_group_stack(_read_xfrm_box(xfrm), xstack)
+    media_part: str | None = None
+    if kind == "pic":
+        blip = child.find(f".//{{{_NS_A}}}blip")
+        rid = blip.attrib.get(f"{{{_NS_R}}}embed", "") if blip is not None else ""
+        media_part = rels.get(rid) if rid else None
+    return {
+        "slide": idx,
+        "kind": kind,
+        "id": sid,
+        "shape_id": sid,
+        "name": name,
+        "group_path": list(group_path),
+        "locked": _is_shape_locked(child),
+        "abs_box_emu": box,
+        "rot_deg": round((parent_rot + _read_xfrm_rot(xfrm)) / 60000.0, 2),
+        "off_slide": _is_off_slide(box, sw, sh),
+        "media_part": media_part,
+        "text": _extract_shape_text(child) if kind == "sp" else "",
+    }
+
+
 def _walk_sp_tree(
     container: ET.Element,
     idx: int,
@@ -156,50 +197,38 @@ def _walk_sp_tree(
     group_path: list[str],
     xstack: list[GroupTransform],
     parent_rot: float,
+    rels: dict[str, str],
     out: list[tuple[ET.Element, dict[str, Any]]],
 ) -> None:
     for child in container:
-        if child.tag == f"{{{_NS_P}}}sp":
-            cnv = child.find(f"./{{{_NS_P}}}nvSpPr/{{{_NS_P}}}cNvPr")
-            if cnv is None:
-                continue
-            sid, name = cnv.attrib.get("id", ""), cnv.attrib.get("name", "")
-            xfrm = child.find(f"./{{{_NS_P}}}spPr/{{{_NS_A}}}xfrm")
-            box = _apply_group_stack(_read_xfrm_box(xfrm), xstack)
-            meta: dict[str, Any] = {
-                "slide": idx,
-                "id": sid,
-                "shape_id": sid,
-                "name": name,
-                "group_path": list(group_path),
-                "locked": _is_shape_locked(child),
-                "abs_box_emu": box,
-                "rot_deg": round((parent_rot + _read_xfrm_rot(xfrm)) / 60000.0, 2),
-                "off_slide": _is_off_slide(box, sw, sh),
-                "text": _extract_shape_text(child),
-            }
-            out.append((child, meta))
+        if child.tag in (f"{{{_NS_P}}}sp", f"{{{_NS_P}}}pic"):
+            kind = "sp" if child.tag == f"{{{_NS_P}}}sp" else "pic"
+            meta = _build_shape_meta(child, kind, idx, sw, sh, group_path, xstack, parent_rot, rels)
+            if meta is not None:
+                out.append((child, meta))
         elif child.tag == f"{{{_NS_P}}}grpSp":
             cnv = child.find(f"./{{{_NS_P}}}nvGrpSpPr/{{{_NS_P}}}cNvPr")
             gname = cnv.attrib.get("name", "") if cnv is not None else ""
             gt = _read_group_transform(child)
             grp_rot = _read_xfrm_rot(child.find(f"./{{{_NS_P}}}grpSpPr/{{{_NS_A}}}xfrm"))
             next_stack = [*xstack, gt] if gt is not None else xstack
-            _walk_sp_tree(child, idx, sw, sh, [*group_path, gname], next_stack, parent_rot + grp_rot, out)
+            _walk_sp_tree(child, idx, sw, sh, [*group_path, gname], next_stack, parent_rot + grp_rot, rels, out)
 
 
-def iter_slide_shapes(root: ET.Element, idx: int, sw: int, sh: int) -> list[tuple[ET.Element, dict[str, Any]]]:
-    """Return [(sp_element, shape_meta_dict)] recursively across <p:spTree> and nested <p:grpSp>."""
+def iter_slide_shapes(
+    root: ET.Element, idx: int, sw: int, sh: int, *, rels: dict[str, str] | None = None
+) -> list[tuple[ET.Element, dict[str, Any]]]:
+    """Return [(el, meta)] for <p:sp> and <p:pic> recursively across <p:spTree> and nested <p:grpSp>."""
     sp_tree = root.find(f".//{{{_NS_P}}}spTree")
     if sp_tree is None:
         return []
     out: list[tuple[ET.Element, dict[str, Any]]] = []
-    _walk_sp_tree(sp_tree, idx, sw, sh, [], [], 0.0, out)
+    _walk_sp_tree(sp_tree, idx, sw, sh, [], [], 0.0, rels or {}, out)
     return out
 
 
 def list_slide_shapes(pptx_path: Path | str, slide_index: int | None = None) -> list[dict[str, object]]:
-    """Return JSON-serializable shape metadata with group affine coords, rot_deg, and off_slide flag."""
+    """Return JSON-serializable sp+pic metadata with group affine coords, rot_deg, off_slide, and media_part."""
     path = Path(pptx_path)
     if not path.is_file():
         raise InvalidPptxError(f"PPTX not found: {path}")
@@ -213,7 +242,8 @@ def list_slide_shapes(pptx_path: Path | str, slide_index: int | None = None) -> 
                 raise InvalidPptxError(f"Slide {slide_index} out of range")
         for idx, part in ordered:
             root = ET.fromstring(zf.read(part))
-            out.extend(meta for _, meta in iter_slide_shapes(root, idx, sw, sh))
+            rels = _slide_rels_map(zf, part)
+            out.extend(meta for _, meta in iter_slide_shapes(root, idx, sw, sh, rels=rels))
     return out
 
 

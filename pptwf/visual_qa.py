@@ -160,6 +160,48 @@ def _export_beat_pngs(
     return beat_images
 
 
+def _sample_frame_indices(total: int, count: int) -> list[int]:
+    if total <= 1 or count <= 1:
+        return [0]
+    return sorted({round(i * (total - 1) / (count - 1)) for i in range(count)})
+
+
+def _write_keyframes(cap: object, cv2: object, total: int, out_dir: Path, count: int) -> tuple[Path, ...]:
+    out_dir.mkdir(parents=True, exist_ok=True)
+    saved: list[Path] = []
+    for seq, frame_idx in enumerate(_sample_frame_indices(max(total, 1), count), start=1):
+        cap.set(cv2.CAP_PROP_POS_FRAMES, frame_idx)  # type: ignore[attr-defined]
+        ok, frame = cap.read()  # type: ignore[attr-defined]
+        if not ok or frame is None:
+            continue
+        ok_enc, buf = cv2.imencode(".png", frame)  # type: ignore[attr-defined]
+        if not ok_enc:
+            continue
+        dest = out_dir / f"frame_{seq:02d}_f{frame_idx:04d}.png"
+        dest.write_bytes(buf.tobytes())
+        saved.append(dest)
+    return tuple(saved)
+
+
+def extract_video_keyframes(video_path: Path, out_dir: Path, count: int = 6) -> tuple[Path, ...]:
+    """Evenly extract keyframe PNGs from a video using cv2; return () when cv2/video unavailable."""
+    if count <= 0 or not video_path.is_file():
+        return ()
+    try:
+        import cv2  # type: ignore[import-not-found]
+    except ImportError:
+        return ()
+    cap = cv2.VideoCapture(str(video_path))
+    if not cap.isOpened():
+        cap.release()
+        return ()
+    try:
+        total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
+        return _write_keyframes(cap, cv2, total, out_dir, count)
+    finally:
+        cap.release()
+
+
 def _run_live_layers(
     deck_pptx: Path,
     qa_dir: Path,
@@ -172,17 +214,20 @@ def _run_live_layers(
         base_images, _ = com_bridge.export_shadow_copy_pngs(deck_pptx, qa_dir / "l2_png")
         beat_images = _export_beat_pngs(deck_pptx, beat_slides, qa_dir, com_bridge) if beat_slides else []
         videos: list[Path] = []
+        frames: list[Path] = []
         if hero_slides:
             with tempfile.TemporaryDirectory(prefix="pptwf_hero_") as tmp:
                 slice_pptx = slice_hero_slides_pptx(deck_pptx, hero_slides, Path(tmp) / "hero_slice.pptx")
                 mp4 = qa_dir / "l3_video" / "hero_slice.mp4"
                 com_bridge.export_video_slice(slice_pptx, mp4)
                 videos.append(mp4)
+                frames.extend(extract_video_keyframes(mp4, qa_dir / "l3_frames"))
         return QaArtifact(
             preflight=preflight,  # type: ignore[arg-type]
             l2_images=tuple([*base_images, *beat_images]),
             l3_videos=tuple(videos),
             live_status="VERIFIED",
+            l3_frames=tuple(frames),
         )
     except ComBridgeError as exc:
         if "WIN_COM_LIVE_PENDING" in str(exc):

@@ -177,7 +177,7 @@ def _scan_and_replace_slide(
 ) -> list[dict[str, Any]]:
     found: list[dict[str, Any]] = []
     for sp, meta in iter_slide_shapes(root, idx, sw, sh):
-        if not _replace_in_shape(sp, find_text, replace_text, match):
+        if meta.get("kind") != "sp" or not _replace_in_shape(sp, find_text, replace_text, match):
             continue
         if meta["locked"]:
             raise ManualLockError(f"Locked shape {meta['name']!r} (id={meta['shape_id']}) on slide {idx} matched")

@@ -127,6 +127,7 @@ class QaArtifact:
     l2_images: tuple[Path, ...]
     l3_videos: tuple[Path, ...]
     live_status: Literal["VERIFIED", "WIN_COM_LIVE_PENDING", "FAILED"]
+    l3_frames: tuple[Path, ...] = ()
 
 
 @dataclass(frozen=True)

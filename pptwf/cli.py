@@ -191,7 +191,15 @@ def _cmd_qa(args: argparse.Namespace) -> int:
     bridge = PowerPointComBridge() if args.live else None
     qa = qa_fn(args.pptx, args.qa_dir, officecli=ocli, com_bridge=bridge, hero_slides=args.hero_slides, beat_slides=args.beat_slides)
     l1_ok, live_ok = qa.preflight.passed, qa.live_status == "VERIFIED"
-    _emit({"passed": l1_ok and (not args.live or live_ok), "l1_preflight_passed": l1_ok, "live_visual_passed": live_ok, "live_status": qa.live_status, "l2_images": [str(p) for p in qa.l2_images], "l3_videos": [str(p) for p in qa.l3_videos]})
+    _emit({
+        "passed": l1_ok and (not args.live or live_ok),
+        "l1_preflight_passed": l1_ok,
+        "live_visual_passed": live_ok,
+        "live_status": qa.live_status,
+        "l2_images": [str(p) for p in qa.l2_images],
+        "l3_videos": [str(p) for p in qa.l3_videos],
+        "l3_frames": [str(p) for p in qa.l3_frames],
+    })
     return 1 if not l1_ok else (2 if args.live and not live_ok else 0)
 
 

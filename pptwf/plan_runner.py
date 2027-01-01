@@ -27,7 +27,7 @@ def get_cli_schema() -> dict[str, Any]:
             "run": "pptwf run <plan.json> -> execute steps in 1 process with auto-snapshot",
             "setup": "pptwf setup [--check-only] [--with-effects] [--refresh] [--upgrade-officecli] [--local-app-data DIR]",
             "ingest": "pptwf ingest <files...> -> asset inventory + resolved_effect_dirs",
-            "shapes": "pptwf shapes <deck.pptx> [--slide N] -> [{slide, shape_id, name, group_path, locked, abs_box_emu, rot_deg, off_slide, text}]",
+            "shapes": "pptwf shapes <deck.pptx> [--slide N] -> sp+pic [{slide, kind, shape_id, name, group_path, locked, abs_box_emu, rot_deg, off_slide, media_part, text}]",
             "media": "pptwf media <deck.pptx> -> [{media_part, size_bytes, bg_slides, pic_refs, ref_count}]",
             "replace-text": "pptwf replace-text <deck.pptx> --find STR --replace STR [--slides N...] [--match exact|substring] [--dry-run]",
             "replace-media": "pptwf replace-media <deck.pptx> --image FILE (--media-part PART | --slide N --target bg|ID_OR_NAME)",
@@ -39,7 +39,7 @@ def get_cli_schema() -> dict[str, Any]:
             "graft": "pptwf graft --workspaces-root DIR --stream KIND --deck-id ID --source-pptx FILE --source-slide N --target-slide N",
             "unlock": "pptwf unlock --workspaces-root DIR --stream KIND --deck-id ID --slides N... [--owner ppt-master|effect-transplant|officecli]",
             "preflight": "pptwf preflight <deck.pptx> [--max-seconds S] [--with-officecli]",
-            "qa": "pptwf qa <deck.pptx> --qa-dir DIR [--hero-slides N...] [--beat-slides N...] [--live]",
+            "qa": "pptwf qa <deck.pptx> --qa-dir DIR [--hero-slides N...] [--beat-slides N...] [--live] (--hero-slides --live auto outputs l3_frames)",
             "reload": "pptwf reload --workspaces-root DIR --stream KIND --deck-id ID --staged FILE [--goto-slide N]",
             "rollback": "pptwf rollback --workspaces-root DIR --stream KIND --deck-id ID [--snapshot FILE]",
             "distill": "pptwf distill <source.pptx> --slides 1-3 --name NAME [--out-dir DIR] [--smoke-live]",
@@ -169,7 +169,7 @@ def _exec_stage3_or_qa(action: str, step: Mapping[str, Any], deck_pptx: Path, ba
         ocli = OfficeCliEngine(paths) if paths.officecli_bin and paths.officecli_bin.is_file() else None
         bridge = PowerPointComBridge() if step.get("live") else None
         qa = run_visual_qa(deck_pptx, _resolve_path(str(step["qa_dir"]), base_dir), officecli=ocli, com_bridge=bridge, hero_slides=step.get("hero_slides", ()), beat_slides=step.get("beat_slides", ()))
-        return {"passed": qa.preflight.passed, "live_status": qa.live_status}
+        return {"passed": qa.preflight.passed, "live_status": qa.live_status, "l3_frames": [str(p) for p in qa.l3_frames]}
     from pptwf.com_bridge import PowerPointComBridge
 
     with deck_write_transaction(deck_pptx, reason="plan-reload", copy_for_inplace_tool=True):

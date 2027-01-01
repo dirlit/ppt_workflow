@@ -2,12 +2,10 @@
 
 from __future__ import annotations
 
-import os
 import re
-import tempfile
 import zipfile
 from pathlib import Path
-from typing import Mapping, Sequence
+from typing import Mapping
 
 try:
     from lxml import etree as ET
@@ -15,6 +13,7 @@ except ImportError:
     import xml.etree.ElementTree as ET  # type: ignore[no-redef]
 
 from pptwf.ooxml_graft import _ordered_slide_parts
+from pptwf.zip_io import write_zip_info_entries_atomic
 
 _NS_P = "http://schemas.openxmlformats.org/presentationml/2006/main"
 _SLIDE_PART_RE = re.compile(r"^ppt/slides/slide\d+\.xml$")
@@ -28,21 +27,6 @@ def _resolve_target_part(zf: zipfile.ZipFile, slide_index: int) -> str:
     return dict(_ordered_slide_parts(zf)).get(slide_index, f"ppt/slides/slide{slide_index}.xml")
 
 
-def _write_zip_atomic(pptx_path: Path, entries: Sequence[tuple[zipfile.ZipInfo, bytes]]) -> None:
-    fd, tmp_name = tempfile.mkstemp(dir=str(pptx_path.parent), prefix=".guard_", suffix=".pptx")
-    os.close(fd)
-    tmp_path = Path(tmp_name)
-    try:
-        with zipfile.ZipFile(tmp_path, "w", compression=zipfile.ZIP_DEFLATED) as zout:
-            for info, payload in entries:
-                zout.writestr(info, payload)
-        os.replace(tmp_path, pptx_path)
-    except BaseException:
-        if tmp_path.exists():
-            tmp_path.unlink()
-        raise
-
-
 def snapshot_non_target_slides(pptx_path: Path, slide_index: int) -> dict[str, bytes]:
     """Capture raw ZIP bytes of all ppt/slides/slide*.xml parts except target slide."""
     if not _is_real_zip(pptx_path):
@@ -52,8 +36,18 @@ def snapshot_non_target_slides(pptx_path: Path, slide_index: int) -> dict[str, b
         return {n: zf.read(n) for n in zf.namelist() if _SLIDE_PART_RE.match(n) and n != target}
 
 
+def snapshot_slides_except(pptx_path: Path, target_indices: frozenset[int]) -> dict[str, bytes]:
+    """Capture raw ZIP bytes of all slide XML parts except target_indices."""
+    if not _is_real_zip(pptx_path):
+        return {}
+    with zipfile.ZipFile(pptx_path, "r") as zf:
+        ordered = dict(_ordered_slide_parts(zf))
+        targets = {ordered.get(i, f"ppt/slides/slide{i}.xml") for i in target_indices}
+        return {n: zf.read(n) for n in zf.namelist() if _SLIDE_PART_RE.match(n) and n not in targets}
+
+
 def restore_non_target_slides(pptx_path: Path, snapshot: Mapping[str, bytes]) -> int:
-    """Restore any non-target slide XML modified during a single-slide write."""
+    """Restore any non-target slide XML modified during an OfficeCLI write."""
     if not snapshot or not _is_real_zip(pptx_path):
         return 0
     with zipfile.ZipFile(pptx_path, "r") as zin:
@@ -68,7 +62,7 @@ def restore_non_target_slides(pptx_path: Path, snapshot: Mapping[str, bytes]) ->
             else:
                 entries.append((info, current))
     if restored:
-        _write_zip_atomic(pptx_path, entries)
+        write_zip_info_entries_atomic(pptx_path, entries, prefix=".guard_")
     return restored
 
 
@@ -98,7 +92,7 @@ def restore_implicit_morph_renames(pptx_path: Path, slide_index: int, original_n
             return 0
         updated = ET.tostring(root, encoding="utf-8", xml_declaration=True)
         entries = [(i, updated if i.filename == part else zin.read(i.filename)) for i in zin.infolist()]
-    _write_zip_atomic(pptx_path, entries)
+    write_zip_info_entries_atomic(pptx_path, entries, prefix=".guard_")
     return reverted
 
 
@@ -115,8 +109,21 @@ def _revert_cnvpr_nodes(root: ET.Element, original_names: Mapping[str, str]) -> 
     return reverted
 
 
+def _find_unstamped_model3d_cnvprs(root: ET.Element, before_ids: frozenset[str]) -> list[ET.Element]:
+    sp_tree = root.find(f".//{{{_NS_P}}}spTree")
+    if sp_tree is None:
+        return []
+    for child in sp_tree:
+        if not any(isinstance(el.tag, str) and el.tag.endswith("}model3d") for el in child.iter()):
+            continue
+        cnvs = [c for c in child.iter(f"{{{_NS_P}}}cNvPr") if (cid := c.attrib.get("id")) and cid not in before_ids]
+        if cnvs and not any(c.attrib.get("name", "").startswith("!!wf3d_") for c in cnvs):
+            return cnvs
+    return []
+
+
 def stamp_new_model3d_anchor(pptx_path: Path, slide_index: int, before_ids: frozenset[str], model_id: str) -> bool:
-    """Stamp !!wf3d_<id> ONLY onto newly inserted cNvPr id(s), never old shapes."""
+    """Stamp !!wf3d_<id> ONLY onto newly inserted model3d container(s), never zoom/old shapes."""
     if not _is_real_zip(pptx_path):
         return False
     anchor = model_id if model_id.startswith("!!wf3d_") else f"!!wf3d_{model_id}"
@@ -125,12 +132,12 @@ def stamp_new_model3d_anchor(pptx_path: Path, slide_index: int, before_ids: froz
         if part not in zin.namelist():
             return False
         root = ET.fromstring(zin.read(part))
-        new_nodes = [c for c in root.iter(f"{{{_NS_P}}}cNvPr") if (cid := c.attrib.get("id")) and cid not in before_ids]
+        new_nodes = _find_unstamped_model3d_cnvprs(root, before_ids)
         if not new_nodes:
             return False
         for cnv in new_nodes:
             cnv.attrib["name"] = anchor
         updated = ET.tostring(root, encoding="utf-8", xml_declaration=True)
         entries = [(i, updated if i.filename == part else zin.read(i.filename)) for i in zin.infolist()]
-    _write_zip_atomic(pptx_path, entries)
+    write_zip_info_entries_atomic(pptx_path, entries, prefix=".guard_")
     return True

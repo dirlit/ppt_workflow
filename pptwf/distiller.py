@@ -5,10 +5,8 @@ from __future__ import annotations
 import hashlib
 import io
 import json
-import os
 import posixpath
 import struct
-import tempfile
 import zipfile
 from collections import defaultdict
 from pathlib import Path
@@ -23,6 +21,7 @@ from pptwf.com_bridge import PowerPointComBridge
 from pptwf.errors import ComBridgeError, InvalidPptxError
 from pptwf.models import DistillResult, LayoutMode
 from pptwf.ooxml_graft import _ordered_slide_parts
+from pptwf.zip_io import write_zip_atomic
 
 _NS_P = "http://schemas.openxmlformats.org/presentationml/2006/main"
 _NS_A = "http://schemas.openxmlformats.org/drawingml/2006/main"
@@ -283,19 +282,7 @@ def _slice_minimal_pptx(src_pptx: Path, selected: list[tuple[int, str]], dest_pp
         parts["docProps/core.xml"], parts["docProps/app.xml"] = _CORE_CLEAN, _APP_CLEAN
         _rewrite_all_rels(parts, media_remap)
         _prune_content_types(zf, parts)
-    dest_pptx.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(dir=str(dest_pptx.parent), prefix=".distill_", suffix=".pptx")
-    os.close(fd)
-    tmp_path = Path(tmp_name)
-    try:
-        with zipfile.ZipFile(tmp_path, "w", compression=zipfile.ZIP_DEFLATED) as zout:
-            for name, payload in sorted(parts.items()):
-                zout.writestr(name, payload)
-        os.replace(tmp_path, dest_pptx)
-    except BaseException:
-        if tmp_path.exists():
-            tmp_path.unlink()
-        raise
+    write_zip_atomic(dest_pptx, parts, prefix=".distill_", sort_keys=True)
 
 
 def _render_recipe_md(name: str, spec: dict[str, Any]) -> str:

@@ -2,10 +2,8 @@
 
 from __future__ import annotations
 
-import os
 import posixpath
 import re
-import tempfile
 import zipfile
 from pathlib import Path
 from typing import Mapping
@@ -18,6 +16,7 @@ except ImportError:
 from pptwf.errors import InvalidPptxError
 from pptwf.master_clone import clone_isolated_layout_chain
 from pptwf.models import TransplantSpec
+from pptwf.zip_io import write_zip_atomic
 
 _NS_P = "http://schemas.openxmlformats.org/presentationml/2006/main"
 _NS_A = "http://schemas.openxmlformats.org/drawingml/2006/main"
@@ -259,16 +258,4 @@ def _ensure_default_extension(parts: dict[str, bytes], ext: str, content_type: s
 
 
 def _write_zip_atomic(dest: Path, parts: Mapping[str, bytes]) -> None:
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(dir=str(dest.parent), prefix=".tx_", suffix=".pptx")
-    os.close(fd)
-    tmp_path = Path(tmp_name)
-    try:
-        with zipfile.ZipFile(tmp_path, "w", compression=zipfile.ZIP_DEFLATED) as zout:
-            for name, payload in parts.items():
-                zout.writestr(name, payload)
-        os.replace(tmp_path, dest)
-    except BaseException:
-        if tmp_path.exists():
-            tmp_path.unlink()
-        raise
+    write_zip_atomic(dest, parts, prefix=".tx_")

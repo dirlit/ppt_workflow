@@ -82,19 +82,25 @@ def ingest_assets(source_paths: Iterable[Path]) -> IngestPlan:
     )
 
 
+def _capture_pre_write_manifest(config: StreamConfig) -> DeckManifest | None:
+    existing = load_manifest(config.manifest_path) if config.manifest_path.is_file() else None
+    if existing is not None and config.deck_pptx.is_file():
+        return detect_manual_locks(config.deck_pptx, existing)
+    return existing
+
+
 def sync_manifest_from_deck(
     config: StreamConfig,
     *,
     deck_path: Path | None = None,
+    pre_write_manifest: DeckManifest | None = None,
     transplanted_indices: frozenset[int] = frozenset(),
     officecli_indices: frozenset[int] = frozenset(),
     save: bool = True,
 ) -> DeckManifest:
     """Reconcile deck.manifest.json with slide SHA-256 fingerprints."""
     target = deck_path or config.deck_pptx
-    existing = load_manifest(config.manifest_path) if config.manifest_path.is_file() else None
-    if existing is not None and config.deck_pptx.is_file():
-        existing = detect_manual_locks(config.deck_pptx, existing)
+    existing = pre_write_manifest if pre_write_manifest is not None else _capture_pre_write_manifest(config)
     prev_map = {s.slide_index: s for s in existing.slides} if existing else {}
 
     entries: list[SlideEntry] = []
@@ -199,33 +205,21 @@ def run_four_stage_pipeline(
     hot_reload_slide: int | None = None,
 ) -> PipelineResult:
     """Execute strict unidirectional Stage 1 -> Stage 2 -> Stage 3 -> Stage 4 on staging file."""
-    snap_path: Path | None = None
-    if config.deck_pptx.is_file():
-        snap_path = create_snapshot(config, reason="pipeline-pre-write").snapshot_path
-
+    pre_write_manifest = _capture_pre_write_manifest(config)
+    snap_path = create_snapshot(config, reason="pipeline-pre-write").snapshot_path if config.deck_pptx.is_file() else None
     staged = _prepare_staged_pptx(config, svg_dir, ppt_master)
     transplanted: set[int] = set()
     for spec in transplants:
         _, new_idx = transplant_effect_slide(staged, spec)
         transplanted.add(new_idx)
 
-    pre_s3_manifest = sync_manifest_from_deck(config, deck_path=staged, transplanted_indices=frozenset(transplanted), save=False)
-    s3_touched: frozenset[int] = frozenset()
-    if stage3_actions and officecli is not None:
-        s3_touched = _apply_stage3_actions(staged, stage3_actions, officecli, pre_s3_manifest)
-
-    qa = run_visual_qa(
-        staged,
-        config.qa_dir,
-        officecli=officecli,
-        com_bridge=com_bridge,
-        hero_slides=hero_slides,
-        beat_slides=beat_slides,
-    )
+    pre_s3_manifest = sync_manifest_from_deck(config, deck_path=staged, pre_write_manifest=pre_write_manifest, transplanted_indices=frozenset(transplanted), save=False)
+    s3_touched = _apply_stage3_actions(staged, stage3_actions, officecli, pre_s3_manifest) if (stage3_actions and officecli is not None) else frozenset()
+    qa = run_visual_qa(staged, config.qa_dir, officecli=officecli, com_bridge=com_bridge, hero_slides=hero_slides, beat_slides=beat_slides)
     if hot_reload_slide is not None and com_bridge is not None:
         com_bridge.hot_reload(config.deck_pptx, staged, goto_slide=hot_reload_slide)
     else:
         os.replace(staged, config.deck_pptx)
 
-    manifest = sync_manifest_from_deck(config, transplanted_indices=frozenset(transplanted), officecli_indices=s3_touched)
+    manifest = sync_manifest_from_deck(config, pre_write_manifest=pre_write_manifest, transplanted_indices=frozenset(transplanted), officecli_indices=s3_touched)
     return PipelineResult(deck_pptx=config.deck_pptx, manifest=manifest, qa=qa, snapshot_path=snap_path)

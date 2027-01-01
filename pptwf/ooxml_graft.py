@@ -3,9 +3,7 @@
 from __future__ import annotations
 
 import hashlib
-import os
 import re
-import tempfile
 import zipfile
 from dataclasses import dataclass
 from pathlib import Path
@@ -20,6 +18,7 @@ except ImportError:
 
 from pptwf.errors import InvalidPptxError, ManualLockError
 from pptwf.models import DeckManifest, SlideEntry
+from pptwf.zip_io import rewrite_zip_entries_atomic
 
 _NS_P = "http://schemas.openxmlformats.org/presentationml/2006/main"
 _NS_R = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
@@ -200,18 +199,7 @@ def graft_slides_raw_zip(
         idx_to_part = dict(_ordered_slide_parts(zf))
     part_map = {idx_to_part.get(idx, f"ppt/slides/slide{idx}.xml"): xml for idx, xml in replacements.items()}
     dest = output_pptx or target_pptx
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(dir=str(dest.parent), prefix=".graft_", suffix=".pptx")
-    os.close(fd)
-    tmp_path = Path(tmp_name)
-    try:
-        _rewrite_zip_preserving_raw(target_pptx, tmp_path, part_map)
-        os.replace(tmp_path, dest)
-    except BaseException:
-        if tmp_path.exists():
-            tmp_path.unlink()
-        raise
-    return dest
+    return rewrite_zip_entries_atomic(target_pptx, dest, part_map, prefix=".graft_")
 
 
 def _assert_not_manual_locked(
@@ -226,23 +214,6 @@ def _assert_not_manual_locked(
             raise ManualLockError(
                 f"Slide {idx} is manual-locked; AI overwrite refused to protect user edits"
             )
-
-
-def _rewrite_zip_preserving_raw(
-    source_zip: Path,
-    dest_zip: Path,
-    part_overrides: Mapping[str, bytes],
-) -> None:
-    """Copy untouched ZIP entries verbatim and write replaced entries cleanly."""
-    with zipfile.ZipFile(source_zip, "r") as zin:
-        existing = set(zin.namelist())
-        missing = [p for p in part_overrides if p not in existing]
-        if missing:
-            raise InvalidPptxError(f"Slide parts not found in target deck: {missing}")
-        with zipfile.ZipFile(dest_zip, "w", compression=zipfile.ZIP_DEFLATED) as zout:
-            for info in zin.infolist():
-                payload = part_overrides.get(info.filename, zin.read(info.filename))
-                zout.writestr(info, payload)
 
 
 _NS_A = "http://schemas.openxmlformats.org/drawingml/2006/main"

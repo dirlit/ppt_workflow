@@ -199,12 +199,13 @@ def _cmd_misc(args: argparse.Namespace) -> int:
     cmd = args.command
     if cmd == "reload":
         from pptwf.com_bridge import PowerPointComBridge
-        from pptwf.workspace import create_snapshot, init_stream_workspace
+        from pptwf.pipeline import deck_write_transaction
+        from pptwf.workspace import init_stream_workspace
 
         cfg = init_stream_workspace(args.workspaces_root, args.stream, args.deck_id)
-        snap = create_snapshot(cfg, reason="hot-reload") if cfg.deck_pptx.is_file() else None
-        res = PowerPointComBridge().hot_reload(cfg.deck_pptx, args.staged, goto_slide=args.goto_slide)
-        return _emit({"reloaded": str(cfg.deck_pptx), "snapshot": str(snap.snapshot_path) if snap else None, "did_quit": res.did_quit})
+        with deck_write_transaction(cfg.deck_pptx, config=cfg, reason="hot-reload", copy_for_inplace_tool=True) as tx:
+            res = PowerPointComBridge().hot_reload(cfg.deck_pptx, args.staged, goto_slide=args.goto_slide)
+        return _emit({"reloaded": str(cfg.deck_pptx), "snapshot": str(tx.snapshot_path) if tx.snapshot_path else None, "did_quit": res.did_quit})
     if cmd == "rollback":
         from pptwf.workspace import init_stream_workspace, rollback_deck
 

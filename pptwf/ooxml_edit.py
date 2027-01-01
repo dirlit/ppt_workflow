@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import importlib
 import posixpath
 import re
 import zipfile
@@ -25,7 +26,7 @@ from pptwf.ooxml_inspect import (
     iter_slide_shapes,
     list_media,
 )
-from pptwf.zip_io import rewrite_zip_entries_atomic, write_zip_info_entries_atomic
+from pptwf.zip_io import auto_write_tx, rewrite_zip_entries_atomic
 
 _NS_P = "http://schemas.openxmlformats.org/presentationml/2006/main"
 _NS_A = "http://schemas.openxmlformats.org/drawingml/2006/main"
@@ -117,6 +118,24 @@ def _assert_unlocked_slides(path: Path, manifest: DeckManifest | None, slide_ind
         raise ManualLockError(f"Slides {blocked} are manual-locked; batch write refused")
 
 
+def _collect_text_replacements(
+    path: Path, find_text: str, replace_text: str, slide_filter: set[int] | None, match: str
+) -> tuple[list[dict[str, Any]], dict[str, bytes]]:
+    hits: list[dict[str, Any]] = []
+    overrides: dict[str, bytes] = {}
+    with zipfile.ZipFile(path, "r") as zf:
+        sw, sh = _slide_size_emu(zf)
+        for idx, part in _ordered_slide_parts(zf):
+            if slide_filter is not None and idx not in slide_filter:
+                continue
+            root = ET.fromstring(zf.read(part))
+            part_hits = _scan_and_replace_slide(root, idx, sw, sh, find_text, replace_text, match)
+            if part_hits:
+                hits.extend(part_hits)
+                overrides[part] = ET.tostring(root, encoding="utf-8", xml_declaration=True)
+    return hits, overrides
+
+
 def replace_text_across_slides(
     pptx_path: Path | str,
     find_text: str,
@@ -136,22 +155,21 @@ def replace_text_across_slides(
     if match not in {"exact", "substring"}:
         raise PolicyViolationError(f"Unsupported match mode: {match!r}")
     slide_filter = set(slides) if slides is not None else None
-    hits: list[dict[str, Any]] = []
-    overrides: dict[str, bytes] = {}
-    with zipfile.ZipFile(path, "r") as zf:
-        sw, sh = _slide_size_emu(zf)
-        for idx, part in _ordered_slide_parts(zf):
-            if slide_filter is not None and idx not in slide_filter:
-                continue
-            root = ET.fromstring(zf.read(part))
-            part_hits = _scan_and_replace_slide(root, idx, sw, sh, find_text, replace_text, match)
-            if part_hits:
-                hits.extend(part_hits)
-                overrides[part] = ET.tostring(root, encoding="utf-8", xml_declaration=True)
-    _assert_unlocked_slides(path, manifest, [int(h["slide"]) for h in hits])
-    if not dry_run and overrides:
-        rewrite_zip_entries_atomic(path, path, overrides, prefix=".rep_txt_")
-    return hits
+    if dry_run:
+        eff_manifest = manifest
+        sibling = path.resolve().parent / "deck.manifest.json"
+        if eff_manifest is None and sibling.is_file():
+            eff_manifest = importlib.import_module("pptwf.workspace").load_manifest(sibling)
+        hits, _ = _collect_text_replacements(path, find_text, replace_text, slide_filter, match)
+        _assert_unlocked_slides(path, eff_manifest, [int(h["slide"]) for h in hits])
+        return hits
+    with auto_write_tx(path, manifest, "replace-text") as tx:
+        eff_manifest = tx.manifest if tx is not None else manifest
+        hits, overrides = _collect_text_replacements(path, find_text, replace_text, slide_filter, match)
+        _assert_unlocked_slides(path, eff_manifest, [int(h["slide"]) for h in hits])
+        if overrides:
+            rewrite_zip_entries_atomic(path, path, overrides, prefix=".rep_txt_")
+        return hits
 
 
 def _scan_and_replace_slide(
@@ -189,14 +207,6 @@ def _sync_content_types(ct_bytes: bytes, ext: str, mime: str, override_part: str
             return ct_bytes
     ET.SubElement(root, f"{{{_NS_CT}}}Default", {"Extension": ext_clean, "ContentType": mime})
     return ET.tostring(root, encoding="utf-8", xml_declaration=True)
-
-
-def _write_zip_with_additions(path: Path, overrides: dict[str, bytes], additions: dict[str, bytes]) -> None:
-    with zipfile.ZipFile(path, "r") as zin:
-        entries = [(info, overrides.get(info.filename, zin.read(info.filename))) for info in zin.infolist()]
-    for name, payload in additions.items():
-        entries.append((zipfile.ZipInfo(name), payload))
-    write_zip_info_entries_atomic(path, entries, prefix=".rep_med_")
 
 
 def _replace_media_in_place(
@@ -246,6 +256,31 @@ def _next_media_and_rid(zf: zipfile.ZipFile, rels_root: ET.Element, new_ext: str
     return f"ppt/media/image{max_m + 1}{new_ext}", f"rId{max_r + 1}"
 
 
+def _replace_media_isolated(
+    path: Path, new_bytes: bytes, new_ext: str, new_mime: str, slide_index: int, target: str, manifest: DeckManifest | None
+) -> dict[str, Any]:
+    _assert_unlocked_slides(path, manifest, (slide_index,))
+    with zipfile.ZipFile(path, "r") as zf:
+        slide_part = dict(_ordered_slide_parts(zf)).get(slide_index)
+        if slide_part is None:
+            raise InvalidPptxError(f"Slide {slide_index} out of range")
+        rels_part = f"ppt/slides/_rels/{posixpath.basename(slide_part)}.rels"
+        s_root = ET.fromstring(zf.read(slide_part))
+        r_root = ET.fromstring(zf.read(rels_part)) if rels_part in zf.namelist() else ET.Element(f"{{{_NS_REL}}}Relationships")
+        blip = _find_target_blip(s_root, slide_index, target)
+        new_media, new_rid = _next_media_and_rid(zf, r_root, new_ext)
+        blip.attrib[f"{{{_NS_R}}}embed"] = new_rid
+        ET.SubElement(r_root, f"{{{_NS_REL}}}Relationship", {"Id": new_rid, "Type": _IMG_REL_TYPE, "Target": f"../media/{posixpath.basename(new_media)}"})
+        ct_updated = _sync_content_types(zf.read("[Content_Types].xml"), new_ext, new_mime)
+        rels_exists = rels_part in zf.namelist()
+    overrides = {slide_part: ET.tostring(s_root, encoding="utf-8", xml_declaration=True), "[Content_Types].xml": ct_updated}
+    additions = {new_media: new_bytes}
+    rels_xml = ET.tostring(r_root, encoding="utf-8", xml_declaration=True)
+    (overrides if rels_exists else additions)[rels_part] = rels_xml
+    rewrite_zip_entries_atomic(path, path, overrides, additions=additions, prefix=".rep_med_")
+    return {"pptx": str(path), "mode": "isolated_clone", "media_part": new_media, "affected_slides": [slide_index]}
+
+
 def replace_media(
     pptx_path: Path | str,
     new_image_path: Path | str,
@@ -265,27 +300,11 @@ def replace_media(
     if new_ext not in _MIME_BY_EXT:
         raise PolicyViolationError(f"Unsupported image extension: {new_ext!r}")
     new_bytes, new_mime = img.read_bytes(), _MIME_BY_EXT[new_ext]
-    if media_part is not None:
-        return _replace_media_in_place(path, new_bytes, new_ext, new_mime, media_part, manifest)
-    if slide_index is None or not target:
+    if media_part is None and (slide_index is None or not target):
         raise PolicyViolationError("replace_media requires media_part or (slide_index + target)")
-    _assert_unlocked_slides(path, manifest, (slide_index,))
-    with zipfile.ZipFile(path, "r") as zf:
-        slide_part = dict(_ordered_slide_parts(zf)).get(slide_index)
-        if slide_part is None:
-            raise InvalidPptxError(f"Slide {slide_index} out of range")
-        rels_part = f"ppt/slides/_rels/{posixpath.basename(slide_part)}.rels"
-        s_root = ET.fromstring(zf.read(slide_part))
-        r_root = ET.fromstring(zf.read(rels_part)) if rels_part in zf.namelist() else ET.Element(f"{{{_NS_REL}}}Relationships")
-        blip = _find_target_blip(s_root, slide_index, target)
-        new_media, new_rid = _next_media_and_rid(zf, r_root, new_ext)
-        blip.attrib[f"{{{_NS_R}}}embed"] = new_rid
-        ET.SubElement(r_root, f"{{{_NS_REL}}}Relationship", {"Id": new_rid, "Type": _IMG_REL_TYPE, "Target": f"../media/{posixpath.basename(new_media)}"})
-        ct_updated = _sync_content_types(zf.read("[Content_Types].xml"), new_ext, new_mime)
-        rels_exists = rels_part in zf.namelist()
-    overrides = {slide_part: ET.tostring(s_root, encoding="utf-8", xml_declaration=True), "[Content_Types].xml": ct_updated}
-    additions = {new_media: new_bytes}
-    rels_xml = ET.tostring(r_root, encoding="utf-8", xml_declaration=True)
-    (overrides if rels_exists else additions)[rels_part] = rels_xml
-    _write_zip_with_additions(path, overrides, additions)
-    return {"pptx": str(path), "mode": "isolated_clone", "media_part": new_media, "affected_slides": [slide_index]}
+    with auto_write_tx(path, manifest, "replace-media") as tx:
+        eff_manifest = tx.manifest if tx is not None else manifest
+        if media_part is not None:
+            return _replace_media_in_place(path, new_bytes, new_ext, new_mime, media_part, eff_manifest)
+        assert slide_index is not None and target is not None
+        return _replace_media_isolated(path, new_bytes, new_ext, new_mime, slide_index, target, eff_manifest)

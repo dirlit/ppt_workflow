@@ -13,7 +13,7 @@ except ImportError:
 from pptwf.errors import InvalidPptxError, PolicyViolationError
 from pptwf.models import DeckManifest
 from pptwf.ooxml_graft import _ordered_slide_parts, detect_manual_locks
-from pptwf.zip_io import rewrite_zip_entries_atomic
+from pptwf.zip_io import auto_write_tx, rewrite_zip_entries_atomic
 
 _NS_P = "http://schemas.openxmlformats.org/presentationml/2006/main"
 _NS_P14 = "http://schemas.microsoft.com/office/powerpoint/2010/main"
@@ -131,20 +131,22 @@ def set_slide_transition(
 ) -> Path:
     """Set slide transition in a single pure-lxml pass with RAW ZIP non-target isolation."""
     pptx_path = Path(pptx_path).resolve()
-    if manifest is not None and transition.strip().lower().startswith("morph"):
-        checked = detect_manual_locks(pptx_path, manifest) if pptx_path.is_file() else manifest
-        assert_morph_allowed(checked, slide_index)
-    if not pptx_path.is_file():
-        raise InvalidPptxError(f"PPTX not found: {pptx_path}")
-    with zipfile.ZipFile(pptx_path, "r") as zf:
-        part = dict(_ordered_slide_parts(zf)).get(slide_index)
-        if part is None:
-            raise InvalidPptxError(f"Slide {slide_index} out of range")
-        root = ET.fromstring(zf.read(part))
-    _strip_existing_transitions(root)
-    new_node = _make_transition_element(transition, spd, adv_tm_ms, dur_ms)
-    if new_node is not None:
-        _insert_in_schema_order(root, new_node)
-    updated = ET.tostring(root, encoding="utf-8", xml_declaration=True)
-    dest = (output_pptx or pptx_path).resolve()
-    return rewrite_zip_entries_atomic(pptx_path, dest, {part: updated}, prefix=".tr_")
+    with auto_write_tx(pptx_path, manifest, "transition", output_pptx=output_pptx) as tx:
+        eff_manifest = tx.manifest if tx is not None else manifest
+        if eff_manifest is not None and transition.strip().lower().startswith("morph"):
+            checked = detect_manual_locks(pptx_path, eff_manifest) if pptx_path.is_file() else eff_manifest
+            assert_morph_allowed(checked, slide_index)
+        if not pptx_path.is_file():
+            raise InvalidPptxError(f"PPTX not found: {pptx_path}")
+        with zipfile.ZipFile(pptx_path, "r") as zf:
+            part = dict(_ordered_slide_parts(zf)).get(slide_index)
+            if part is None:
+                raise InvalidPptxError(f"Slide {slide_index} out of range")
+            root = ET.fromstring(zf.read(part))
+        _strip_existing_transitions(root)
+        new_node = _make_transition_element(transition, spd, adv_tm_ms, dur_ms)
+        if new_node is not None:
+            _insert_in_schema_order(root, new_node)
+        updated = ET.tostring(root, encoding="utf-8", xml_declaration=True)
+        dest = (output_pptx or pptx_path).resolve()
+        return rewrite_zip_entries_atomic(pptx_path, dest, {part: updated}, prefix=".tr_")

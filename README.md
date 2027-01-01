@@ -1,4 +1,4 @@
-# ppt-workflow (`pptwf`) v3.2.0
+# ppt-workflow (`pptwf`)
 
 Pure-Python native PowerPoint + open-source motion arsenal workflow.  
 **单一真源（`deck.pptx` + `deck.manifest.json`）· 零 Node/TS 画布 · 零假 `DeckIR` · 零常驻 PPT MCP。**

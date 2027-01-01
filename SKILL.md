@@ -1,8 +1,8 @@
 ---
 name: ppt-workflow-v3
-description: Native PowerPoint + open-source motion arsenal workflow (pure Python pptwf CLI v3.2.0).
+description: Native PowerPoint + open-source motion arsenal workflow (pure Python pptwf CLI).
 ---
-# 幻灯工坊 v3.2.0 (`pptwf`) 主技能入口
+# 幻灯工坊 (`pptwf`) 主技能入口
 
 唯一真源：`workspaces/{research,competition,template}/decks/<id>/deck.pptx` + `deck.manifest.json`。
 禁止引入 Node/TS、自研画布、假 `DeckIR` 或常驻 PPT MCP；禁止修改外置 `ppt-master` 源码或注册其 `SKILL.md`。

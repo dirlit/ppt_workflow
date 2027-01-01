@@ -8,26 +8,26 @@ import time
 from pathlib import Path
 from typing import Any, Mapping
 
+import pptwf
 from pptwf.errors import EngineMissingError, InvalidPptxError, PptwfError
 from pptwf.models import DeckManifest, EnginePaths, StreamConfig, TransplantSpec
 from pptwf.paths import resolve_effect_dir, resolve_from_env_mapping
 from pptwf.pipeline import DeckWriteTransaction, deck_write_transaction
 
 _REPO_ROOT = Path(__file__).resolve().parent.parent
-_MUTATING_ACTIONS = frozenset({"svg_build", "transplant", "patch_text", "replace_text", "replace_media", "transition", "stage3_batch"})
 
 
 def get_cli_schema() -> dict[str, Any]:
     """Return compact (<4500 chars) machine-readable schema for Zero-Grep AX."""
     return {
-        "version": "3.2.0",
+        "version": pptwf.__version__,
         "workflow": ["pptwf schema", "officecli help pptx (generic edits)", "pptwf run plan.json"],
         "commands": {
             "schema": "Print this JSON schema (<100ms)",
             "run": "pptwf run <plan.json> -> execute steps in 1 process with auto-snapshot",
             "setup": "pptwf setup [--check-only] [--with-effects] [--refresh] [--upgrade-officecli] [--local-app-data DIR]",
             "ingest": "pptwf ingest <files...> -> asset inventory + resolved_effect_dirs",
-            "shapes": "pptwf shapes <deck.pptx> [--slide N] -> [{slide, shape_id, name, group_path, locked, abs_box_emu, off_slide, text}]",
+            "shapes": "pptwf shapes <deck.pptx> [--slide N] -> [{slide, shape_id, name, group_path, locked, abs_box_emu, rot_deg, off_slide, text}]",
             "media": "pptwf media <deck.pptx> -> [{media_part, size_bytes, bg_slides, pic_refs, ref_count}]",
             "replace-text": "pptwf replace-text <deck.pptx> --find STR --replace STR [--slides N...] [--match exact|substring] [--dry-run]",
             "replace-media": "pptwf replace-media <deck.pptx> --image FILE (--media-part PART | --slide N --target bg|ID_OR_NAME)",
@@ -97,7 +97,7 @@ def _resolve_path(raw: str, base_dir: Path) -> Path:
 
 
 def _exec_step(
-    step: Mapping[str, Any], deck_pptx: Path, base_dir: Path, paths: EnginePaths, manifest: DeckManifest | None
+    step: Mapping[str, Any], deck_pptx: Path, base_dir: Path, paths: EnginePaths, tx: DeckWriteTransaction
 ) -> dict[str, Any]:
     action = str(step.get("action") or "").strip().lower()
     if action == "svg_build":
@@ -107,7 +107,8 @@ def _exec_step(
         if not raw_dir:
             raise InvalidPptxError("svg_build step requires 'project_dir' or 'svg_dir'")
         out = _resolve_path(str(step["output_pptx"]), base_dir) if step.get("output_pptx") else deck_pptx
-        PptMasterEngine(paths).svg_to_pptx(_resolve_path(str(raw_dir), base_dir), out)
+        with deck_write_transaction(out, reason="plan-svg-build"):
+            PptMasterEngine(paths).svg_to_pptx(_resolve_path(str(raw_dir), base_dir), out)
         return {"output_pptx": str(out)}
     if action == "transplant":
         from pptwf.effect_transplant import transplant_effect_slide
@@ -119,35 +120,47 @@ def _exec_step(
     if action == "patch_text":
         from pptwf.ooxml_graft import patch_slide_text_inplace
 
-        patch_slide_text_inplace(deck_pptx, int(step["slide"]), step["shape"], str(step["text"]), manifest=manifest)
+        patch_slide_text_inplace(deck_pptx, int(step["slide"]), step["shape"], str(step["text"]), manifest=tx.manifest)
         return {"slide": int(step["slide"]), "shape": step["shape"]}
     if action == "replace_text":
         from pptwf.ooxml_edit import replace_text_across_slides
 
         hits = replace_text_across_slides(
             deck_pptx, str(step["find"]), str(step["replace"]),
-            slides=step.get("slides"), match=str(step.get("match", "exact")), dry_run=bool(step.get("dry_run", False)), manifest=manifest,
+            slides=step.get("slides"), match=str(step.get("match", "exact")), dry_run=bool(step.get("dry_run", False)), manifest=tx.manifest,
         )
         return {"count": len(hits), "hits": hits}
     if action == "replace_media":
         from pptwf.ooxml_edit import replace_media
 
         img = _resolve_path(str(step["image"]), base_dir)
-        return replace_media(deck_pptx, img, media_part=step.get("media_part"), slide_index=step.get("slide"), target=step.get("target"), manifest=manifest)
-    return _exec_late_step(action, step, deck_pptx, base_dir, paths, manifest)
+        return replace_media(deck_pptx, img, media_part=step.get("media_part"), slide_index=step.get("slide"), target=step.get("target"), manifest=tx.manifest)
+    return _exec_late_step(action, step, deck_pptx, base_dir, paths, tx)
 
 
-def _exec_stage3_or_qa(action: str, step: Mapping[str, Any], deck_pptx: Path, base_dir: Path, paths: EnginePaths, manifest: DeckManifest | None) -> dict[str, Any]:
-    if action == "stage3_batch":
-        from pptwf.engine_officecli import OfficeCliEngine, extract_raw_batch_slides
+def _exec_stage3_batch(step: Mapping[str, Any], deck_pptx: Path, paths: EnginePaths, tx: DeckWriteTransaction) -> dict[str, Any]:
+    from pptwf.engine_officecli import OfficeCliEngine, extract_raw_batch_slides
 
-        engine = OfficeCliEngine(paths)
+    engine = OfficeCliEngine(paths)
+    with deck_write_transaction(deck_pptx, reason="plan-stage3", copy_for_inplace_tool=True):
         if step.get("commands"):
             cmds = step["commands"]
             mutated, _, _ = extract_raw_batch_slides(cmds)
-            res = engine.apply_raw_batch(deck_pptx, cmds, manifest=manifest)
+            res = engine.apply_raw_batch(deck_pptx, cmds, manifest=tx.manifest)
+            for idx in mutated:
+                tx.record_officecli(int(idx))
             return {"executed": len(cmds), "mutated_slides": sorted(mutated), "stdout": res.stdout.strip()}
-        return {"executed": len(engine.apply_batch(deck_pptx, step.get("actions", ()), manifest=manifest))}
+        acts = step.get("actions", ())
+        done = engine.apply_batch(deck_pptx, acts, manifest=tx.manifest)
+        for act in acts:
+            if str(act.get("type") or act.get("action") or "").strip().lower() != "transition":
+                tx.record_officecli(int(act.get("slide") or act.get("source_slide") or 0))
+        return {"executed": len(done)}
+
+
+def _exec_stage3_or_qa(action: str, step: Mapping[str, Any], deck_pptx: Path, base_dir: Path, paths: EnginePaths, tx: DeckWriteTransaction) -> dict[str, Any]:
+    if action == "stage3_batch":
+        return _exec_stage3_batch(step, deck_pptx, paths, tx)
     if action == "qa":
         from pptwf.com_bridge import PowerPointComBridge
         from pptwf.engine_officecli import OfficeCliEngine
@@ -159,15 +172,16 @@ def _exec_stage3_or_qa(action: str, step: Mapping[str, Any], deck_pptx: Path, ba
         return {"passed": qa.preflight.passed, "live_status": qa.live_status}
     from pptwf.com_bridge import PowerPointComBridge
 
-    res = PowerPointComBridge().hot_reload(deck_pptx, _resolve_path(str(step["staged"]), base_dir), goto_slide=step.get("goto_slide"))
+    with deck_write_transaction(deck_pptx, reason="plan-reload", copy_for_inplace_tool=True):
+        res = PowerPointComBridge().hot_reload(deck_pptx, _resolve_path(str(step["staged"]), base_dir), goto_slide=step.get("goto_slide"))
     return {"reloaded": str(deck_pptx), "did_quit": res.did_quit}
 
 
-def _exec_late_step(action: str, step: Mapping[str, Any], deck_pptx: Path, base_dir: Path, paths: EnginePaths, manifest: DeckManifest | None) -> dict[str, Any]:
+def _exec_late_step(action: str, step: Mapping[str, Any], deck_pptx: Path, base_dir: Path, paths: EnginePaths, tx: DeckWriteTransaction) -> dict[str, Any]:
     if action == "transition":
         from pptwf.transitions import set_slide_transition
 
-        set_slide_transition(deck_pptx, int(step["slide"]), str(step["transition"]), manifest=manifest, spd=step.get("spd"), adv_tm_ms=step.get("adv_tm_ms"), dur_ms=step.get("dur_ms"))
+        set_slide_transition(deck_pptx, int(step["slide"]), str(step["transition"]), manifest=tx.manifest, spd=step.get("spd"), adv_tm_ms=step.get("adv_tm_ms"), dur_ms=step.get("dur_ms"))
         return {"slide": int(step["slide"]), "transition": str(step["transition"])}
     if action == "preflight":
         from pptwf.preflight import run_preflight
@@ -181,26 +195,12 @@ def _exec_late_step(action: str, step: Mapping[str, Any], deck_pptx: Path, base_
             ocli_ok = True
         return {"passed": rep.passed, "officecli_validated": ocli_ok, "issues": len(rep.issues)}
     if action in {"stage3_batch", "qa", "reload"}:
-        return _exec_stage3_or_qa(action, step, deck_pptx, base_dir, paths, manifest)
+        return _exec_stage3_or_qa(action, step, deck_pptx, base_dir, paths, tx)
     raise PptwfError(f"Unsupported plan step action: {action!r}", code="INVALID_PLAN_ACTION")
 
 
-def _advance_tx_after_step(tx: DeckWriteTransaction, step: Mapping[str, Any], detail: Mapping[str, Any]) -> None:
-    action = str(step.get("action") or "").strip().lower()
-    if action == "transplant":
-        tx.record_transplant(int(detail["inserted_slide"]))
-    if action == "stage3_batch":
-        for idx in detail.get("mutated_slides", ()):
-            tx.record_officecli(int(idx))
-        for act in step.get("actions", ()):
-            if str(act.get("type") or act.get("action") or "").strip().lower() != "transition":
-                tx.record_officecli(int(act.get("slide") or act.get("source_slide") or 0))
-    if action in _MUTATING_ACTIONS and not (action == "replace_text" and step.get("dry_run")):
-        tx.refresh_in_memory()
-
-
 def run_plan(plan: Mapping[str, Any] | Path | str, *, repo_root: Path | None = None) -> dict[str, Any]:
-    """Execute a declarative plan.json in 1 process via the unified write-transaction gate."""
+    """Execute a declarative plan.json in 1 process via the reentrant write-transaction gate."""
     t0 = time.perf_counter()
     if isinstance(plan, (Path, str)):
         plan_path = Path(plan).resolve()
@@ -209,12 +209,13 @@ def run_plan(plan: Mapping[str, Any] | Path | str, *, repo_root: Path | None = N
         base_dir, data = Path.cwd().resolve(), dict(plan)
     deck_pptx, cfg = _resolve_plan_target(data, base_dir)
     paths = resolve_from_env_mapping(repo_root or _REPO_ROOT, os.environ)
+    steps = data.get("steps", ())
+    needs_copy = any(str(s.get("action") or "").strip().lower() in {"stage3_batch", "reload"} for s in steps)
     step_results: list[dict[str, Any]] = []
-    with deck_write_transaction(deck_pptx, config=cfg, reason="plan-run", bare_snapshot=True) as tx:
-        for raw_step in data.get("steps", ()):
+    with deck_write_transaction(deck_pptx, config=cfg, reason="plan-run", bare_snapshot=True, copy_for_inplace_tool=needs_copy) as tx:
+        for raw_step in steps:
             st0 = time.perf_counter()
-            detail = _exec_step(raw_step, deck_pptx, base_dir, paths, tx.manifest)
-            _advance_tx_after_step(tx, raw_step, detail)
+            detail = _exec_step(raw_step, deck_pptx, base_dir, paths, tx)
             step_results.append({"action": raw_step.get("action"), "ok": True, "elapsed_ms": round((time.perf_counter() - st0) * 1000, 2), "detail": detail})
     return {
         "ok": True, "deck_pptx": str(deck_pptx),

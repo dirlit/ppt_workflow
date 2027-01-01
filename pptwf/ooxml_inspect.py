@@ -101,6 +101,18 @@ def _read_xfrm_box(xfrm: ET.Element | None) -> AffineBox | None:
     )
 
 
+def _read_xfrm_rot(xfrm: ET.Element | None) -> float:
+    if xfrm is None:
+        return 0.0
+    raw = xfrm.attrib.get("rot")
+    if not raw:
+        return 0.0
+    try:
+        return float(raw)
+    except ValueError:
+        return 0.0
+
+
 def _read_group_transform(grp: ET.Element) -> GroupTransform | None:
     xfrm = grp.find(f"./{{{_NS_P}}}grpSpPr/{{{_NS_A}}}xfrm")
     box = _read_xfrm_box(xfrm)
@@ -143,6 +155,7 @@ def _walk_sp_tree(
     sh: int,
     group_path: list[str],
     xstack: list[GroupTransform],
+    parent_rot: float,
     out: list[tuple[ET.Element, dict[str, Any]]],
 ) -> None:
     for child in container:
@@ -151,7 +164,8 @@ def _walk_sp_tree(
             if cnv is None:
                 continue
             sid, name = cnv.attrib.get("id", ""), cnv.attrib.get("name", "")
-            box = _apply_group_stack(_read_xfrm_box(child.find(f"./{{{_NS_P}}}spPr/{{{_NS_A}}}xfrm")), xstack)
+            xfrm = child.find(f"./{{{_NS_P}}}spPr/{{{_NS_A}}}xfrm")
+            box = _apply_group_stack(_read_xfrm_box(xfrm), xstack)
             meta: dict[str, Any] = {
                 "slide": idx,
                 "id": sid,
@@ -160,6 +174,7 @@ def _walk_sp_tree(
                 "group_path": list(group_path),
                 "locked": _is_shape_locked(child),
                 "abs_box_emu": box,
+                "rot_deg": round((parent_rot + _read_xfrm_rot(xfrm)) / 60000.0, 2),
                 "off_slide": _is_off_slide(box, sw, sh),
                 "text": _extract_shape_text(child),
             }
@@ -168,8 +183,9 @@ def _walk_sp_tree(
             cnv = child.find(f"./{{{_NS_P}}}nvGrpSpPr/{{{_NS_P}}}cNvPr")
             gname = cnv.attrib.get("name", "") if cnv is not None else ""
             gt = _read_group_transform(child)
+            grp_rot = _read_xfrm_rot(child.find(f"./{{{_NS_P}}}grpSpPr/{{{_NS_A}}}xfrm"))
             next_stack = [*xstack, gt] if gt is not None else xstack
-            _walk_sp_tree(child, idx, sw, sh, [*group_path, gname], next_stack, out)
+            _walk_sp_tree(child, idx, sw, sh, [*group_path, gname], next_stack, parent_rot + grp_rot, out)
 
 
 def iter_slide_shapes(root: ET.Element, idx: int, sw: int, sh: int) -> list[tuple[ET.Element, dict[str, Any]]]:
@@ -178,12 +194,12 @@ def iter_slide_shapes(root: ET.Element, idx: int, sw: int, sh: int) -> list[tupl
     if sp_tree is None:
         return []
     out: list[tuple[ET.Element, dict[str, Any]]] = []
-    _walk_sp_tree(sp_tree, idx, sw, sh, [], [], out)
+    _walk_sp_tree(sp_tree, idx, sw, sh, [], [], 0.0, out)
     return out
 
 
 def list_slide_shapes(pptx_path: Path | str, slide_index: int | None = None) -> list[dict[str, object]]:
-    """Return JSON-serializable shape metadata with group affine coords and off_slide flag."""
+    """Return JSON-serializable shape metadata with group affine coords, rot_deg, and off_slide flag."""
     path = Path(pptx_path)
     if not path.is_file():
         raise InvalidPptxError(f"PPTX not found: {path}")

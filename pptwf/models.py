@@ -75,6 +75,7 @@ class DeckManifest:
     stream: StreamKind
     deck_id: str
     slides: tuple[SlideEntry, ...]
+    verified_stat: tuple[str, int, int, int] | None = None
 
 
 @dataclass(frozen=True)
@@ -167,6 +168,8 @@ class RefStyleProfile:
     minor_font: str
     slide_size_emu: tuple[int, int]
     layout_names: tuple[str, ...]
+    slide_colors: tuple[tuple[str, int], ...] = ()
+    slide_fonts: tuple[tuple[str, int], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -180,6 +183,8 @@ class MultiRefStylePlan:
     slide_size_emu: tuple[int, int]
     layout_names: tuple[str, ...]
     conflicts: tuple[str, ...]
+    slide_colors: tuple[tuple[str, int], ...] = ()
+    slide_fonts: tuple[tuple[str, int], ...] = ()
 
 
 @dataclass(frozen=True)

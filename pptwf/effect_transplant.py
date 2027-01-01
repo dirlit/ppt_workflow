@@ -16,7 +16,7 @@ except ImportError:
 from pptwf.errors import InvalidPptxError
 from pptwf.master_clone import clone_isolated_layout_chain
 from pptwf.models import TransplantSpec
-from pptwf.zip_io import write_zip_atomic
+from pptwf.zip_io import auto_write_tx, write_zip_atomic
 
 _NS_P = "http://schemas.openxmlformats.org/presentationml/2006/main"
 _NS_A = "http://schemas.openxmlformats.org/drawingml/2006/main"
@@ -50,26 +50,30 @@ def transplant_effect_slide(
     output_pptx = Path(output_pptx) if output_pptx is not None else None
     if not target_pptx.is_file() or not spec.source_pptx.is_file():
         raise InvalidPptxError("Both target_pptx and source_pptx must exist")
+    with auto_write_tx(target_pptx, None, "transplant", output_pptx=output_pptx) as tx:
+        dest, pres_pos = _do_transplant(target_pptx, spec, output_pptx)
+        if tx is not None:
+            tx.record_transplant(pres_pos)
+        return dest, pres_pos
 
+
+def _do_transplant(target_pptx: Path, spec: TransplantSpec, output_pptx: Path | None) -> tuple[Path, int]:
     with zipfile.ZipFile(target_pptx, "r") as z_tgt, zipfile.ZipFile(spec.source_pptx, "r") as z_src:
         parts = {name: z_tgt.read(name) for name in z_tgt.namelist()}
         src_part = f"ppt/slides/slide{spec.source_slide_index}.xml"
         if src_part not in z_src.namelist():
             raise InvalidPptxError(f"Source slide not found: {src_part}")
-
         new_idx = _next_index(parts.keys(), _SLIDE_NUM_RE)
         slide_root = ET.fromstring(z_src.read(src_part))
         _remap_spids(slide_root, base_id=1000 + new_idx * 100)
         _dedupe_transitions(slide_root)
         _apply_font_bindings(slide_root, spec.font_bindings, spec.installed_fonts)
-
         new_rels_xml = _transplant_slide_rels(z_src, parts, spec, new_idx, slide_root)
         new_part = f"ppt/slides/slide{new_idx}.xml"
         parts[new_part] = ET.tostring(slide_root, encoding="utf-8", xml_declaration=True)
         parts[f"ppt/slides/_rels/slide{new_idx}.xml.rels"] = new_rels_xml
         pres_pos = _register_slide_in_presentation(parts, new_idx, spec.target_slide_index)
         _ensure_content_types(parts, new_part, _SLIDE_CT)
-
     dest = output_pptx or target_pptx
     _write_zip_atomic(dest, parts)
     return dest, pres_pos

@@ -1,9 +1,10 @@
-"""Strict unidirectional 4-Stage pipeline & unified write-transaction gate (Layer L4)."""
+"""Strict unidirectional 4-Stage pipeline & reentrant write-transaction gate (Layer L4)."""
 
 from __future__ import annotations
 
 import os
 import shutil
+import threading
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -17,7 +18,6 @@ from pptwf.engine_pptmaster import PptMasterEngine
 from pptwf.errors import InvalidPptxError, PolicyViolationError
 from pptwf.models import DeckManifest, IngestPlan, QaArtifact, SlideEntry, Stage3Action, StreamConfig, TransplantSpec
 from pptwf.ooxml_graft import detect_manual_locks, fingerprint_pptx
-from pptwf.paths import sha256_file
 from pptwf.visual_qa import run_visual_qa
 from pptwf.workspace import create_snapshot, load_manifest, save_manifest
 
@@ -28,6 +28,7 @@ _PURE_VECTOR_EFFECTS = ("016_sweep_glow", "008_vector_grid", "021_wordcloud")
 _PHOTO_EFFECTS = ("007_ring_blades", "018_camera_whip", "020_photo_relay")
 _VECTOR_ROUTING = ("016_sweep_glow", "svg_to_drawingml", "chart_by_series", "slide_zoom")
 _PHOTO_ROUTING = ("007_ring_blades", "svg_to_drawingml", "chart_by_series", "slide_zoom")
+_TX_LOCAL = threading.local()
 
 
 @dataclass(frozen=True)
@@ -38,6 +39,22 @@ class PipelineResult:
     manifest: DeckManifest
     qa: QaArtifact
     snapshot_path: Path | None
+
+
+def _active_tx_map() -> dict[Path, list[object]]:
+    if not hasattr(_TX_LOCAL, "active"):
+        _TX_LOCAL.active = {}
+    return _TX_LOCAL.active
+
+
+def has_active_transaction(target_pptx: Path) -> bool:
+    """Return True if the current thread already holds a write transaction for target_pptx."""
+    return target_pptx.resolve() in _active_tx_map()
+
+
+def _file_stat_key(path: Path) -> tuple[int, int, int] | None:
+    st = path.stat() if path.is_file() else None
+    return (st.st_ino, st.st_mtime_ns, st.st_size) if st is not None else None
 
 
 def _png_has_alpha(path: Path) -> bool:
@@ -109,7 +126,7 @@ def _shift_indices(indices: set[int], ins: int) -> None:
 
 
 class DeckWriteTransaction:
-    """Single write-transaction gate unifying pre-write lock detection, snapshot, and manifest sync."""
+    """Thread-local reentrant write-transaction gate unifying lock check, snapshot, and manifest sync."""
 
     def __init__(self, deck_pptx: Path, cfg: StreamConfig | None, manifest: DeckManifest | None, snapshot_path: Path | None) -> None:
         self.deck_pptx, self.cfg, self.manifest, self.snapshot_path = deck_pptx, cfg, manifest, snapshot_path
@@ -126,41 +143,55 @@ class DeckWriteTransaction:
         if slide_index > 0:
             self.officecli_touched.add(slide_index)
 
-    def refresh_in_memory(self, deck_path: Path | None = None) -> DeckManifest | None:
+    def _sync(self, deck_path: Path | None, *, save: bool) -> DeckManifest | None:
         target = deck_path or self.deck_pptx
         if self.cfg is None or not target.is_file():
             return self.manifest
         self.manifest = sync_manifest_from_deck(
             self.cfg, deck_path=target, pre_write_manifest=self.manifest,
-            transplanted_indices=frozenset(self.transplanted), officecli_indices=frozenset(self.officecli_touched), save=False,
+            transplanted_indices=frozenset(self.transplanted), officecli_indices=frozenset(self.officecli_touched), save=save,
         )
         return self.manifest
+
+    def refresh_in_memory(self, deck_path: Path | None = None) -> DeckManifest | None:
+        return self._sync(deck_path, save=False)
 
     def commit(self) -> DeckManifest | None:
-        if self.cfg is None or not self.deck_pptx.is_file():
-            return self.manifest
-        self.manifest = sync_manifest_from_deck(
-            self.cfg, deck_path=self.deck_pptx, pre_write_manifest=self.manifest,
-            transplanted_indices=frozenset(self.transplanted), officecli_indices=frozenset(self.officecli_touched), save=True,
-        )
-        return self.manifest
+        return self._sync(None, save=True)
 
 
-def _make_bare_snapshot(deck_pptx: Path) -> Path:
+def _make_bare_snapshot(deck_pptx: Path, *, copy_for_inplace_tool: bool) -> Path:
     snap_dir = deck_pptx.parent / ".pptwf_snapshots"
     snap_dir.mkdir(parents=True, exist_ok=True)
-    ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-    snap_file = snap_dir / f"snap_{ts}_{deck_pptx.stem}.pptx"
-    shutil.copy2(deck_pptx, snap_file)
+    snap_file = snap_dir / f"snap_{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')}_{deck_pptx.stem}.pptx"
+    if copy_for_inplace_tool:
+        shutil.copy2(deck_pptx, snap_file)
+    else:
+        try:
+            os.link(deck_pptx, snap_file)
+        except OSError:
+            shutil.copy2(deck_pptx, snap_file)
     return snap_file
 
 
 def _cleanup_unused_snapshot(snap_path: Path | None) -> None:
-    if snap_path is None:
-        return
-    for candidate in (snap_path, snap_path.with_suffix(".manifest.json")):
-        if candidate.is_file():
-            candidate.unlink()
+    for c in ((snap_path, snap_path.with_suffix(".manifest.json")) if snap_path else ()):
+        c.unlink(missing_ok=True)
+
+
+def _open_outer_tx(
+    deck_pptx: Path, config: StreamConfig | None, reason: str, snapshot: bool, bare_snapshot: bool, copy_for_inplace_tool: bool
+) -> DeckWriteTransaction:
+    cfg = resolve_deck_workspace(deck_pptx, config)
+    pre_m = _capture_pre_write_manifest(cfg) if cfg is not None else None
+    snap_path: Path | None = None
+    if snapshot and deck_pptx.is_file():
+        snap_path = (
+            create_snapshot(cfg, reason=reason, copy_for_inplace_tool=copy_for_inplace_tool).snapshot_path
+            if cfg is not None
+            else (_make_bare_snapshot(deck_pptx, copy_for_inplace_tool=copy_for_inplace_tool) if bare_snapshot else None)
+        )
+    return DeckWriteTransaction(deck_pptx, cfg, pre_m, snap_path)
 
 
 @contextmanager
@@ -171,22 +202,36 @@ def deck_write_transaction(
     reason: str = "write",
     snapshot: bool = True,
     bare_snapshot: bool = False,
+    copy_for_inplace_tool: bool = False,
 ) -> Iterator[DeckWriteTransaction]:
-    """Unified pre-write lock/snapshot + post-write manifest sync gate for all deck writers."""
+    """Thread-local reentrant pre-write lock/snapshot + post-write manifest sync gate."""
     deck_pptx = target_pptx.resolve()
-    cfg = resolve_deck_workspace(deck_pptx, config)
-    pre_m = _capture_pre_write_manifest(cfg) if cfg is not None else None
-    before_sha = sha256_file(deck_pptx) if deck_pptx.is_file() else None
-    snap_path: Path | None = None
-    if snapshot and deck_pptx.is_file():
-        snap_path = create_snapshot(cfg, reason=reason).snapshot_path if cfg is not None else (_make_bare_snapshot(deck_pptx) if bare_snapshot else None)
-    tx = DeckWriteTransaction(deck_pptx, cfg, pre_m, snap_path)
+    active = _active_tx_map()
+    existing = active.get(deck_pptx)
+    if existing is not None:
+        tx = existing[0]
+        assert isinstance(tx, DeckWriteTransaction)
+        existing[1] = int(existing[1]) + 1
+        inner_before = _file_stat_key(deck_pptx)
+        try:
+            yield tx
+        finally:
+            existing[1] = int(existing[1]) - 1
+        if _file_stat_key(deck_pptx) != inner_before:
+            tx.refresh_in_memory()
+        return
+
+    before_stat = _file_stat_key(deck_pptx)
+    tx = _open_outer_tx(deck_pptx, config, reason, snapshot, bare_snapshot, copy_for_inplace_tool)
+    active[deck_pptx] = [tx, 1]
     try:
         yield tx
     except BaseException:
-        if before_sha is not None and deck_pptx.is_file() and sha256_file(deck_pptx) == before_sha:
-            _cleanup_unused_snapshot(snap_path)
+        active.pop(deck_pptx, None)
+        if before_stat is not None and _file_stat_key(deck_pptx) == before_stat:
+            _cleanup_unused_snapshot(tx.snapshot_path)
         raise
+    active.pop(deck_pptx, None)
     tx.commit()
 
 
@@ -211,7 +256,9 @@ def sync_manifest_from_deck(
         )
         for fp in fingerprint_pptx(target)
     ]
-    manifest = DeckManifest("3.0", config.stream, config.deck_id, tuple(entries))
+    st = target.stat() if target.is_file() else None
+    vstat = (str(target.resolve()), st.st_ino, st.st_mtime_ns, st.st_size) if st is not None else None
+    manifest = DeckManifest("3.0", config.stream, config.deck_id, tuple(entries), verified_stat=vstat)
     if save:
         save_manifest(config.manifest_path, manifest)
     return manifest
@@ -240,7 +287,6 @@ def _dispatch_stage3_action(staged_pptx: Path, act: Stage3Action, officecli: Off
         return
     if act.kind == "chart_by_series":
         officecli.set_chart_by_series(staged_pptx, act.slide_index, act.chart_index)
-        return
     if act.kind == "transition":
         officecli.set_transition(staged_pptx, act.slide_index, act.transition, manifest=manifest)
 
@@ -280,7 +326,8 @@ def run_four_stage_pipeline(
     hot_reload_slide: int | None = None,
 ) -> PipelineResult:
     """Execute strict unidirectional Stage 1 -> Stage 2 -> Stage 3 -> Stage 4 on staging file."""
-    with deck_write_transaction(config.deck_pptx, config=config, reason="pipeline-pre-write") as tx:
+    needs_copy = bool(stage3_actions or hot_reload_slide is not None)
+    with deck_write_transaction(config.deck_pptx, config=config, reason="pipeline-pre-write", copy_for_inplace_tool=needs_copy) as tx:
         staged = _prepare_staged_pptx(config, svg_dir, ppt_master)
         for spec in transplants:
             _, new_idx = transplant_effect_slide(staged, spec)

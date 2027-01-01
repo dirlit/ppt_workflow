@@ -171,11 +171,11 @@ def _build_shared_bg_deck(path: Path, png_bytes: bytes) -> Path:
 
 class TestV32Gates(unittest.TestCase):
     def test_v32_schema_version_and_facade_exports(self) -> None:
-        self.assertEqual(pptwf.__version__, "3.2.0")
+        self.assertTrue(pptwf.__version__.startswith("3.2."))
         for sym in ("list_slide_shapes", "list_media", "replace_text_across_slides", "replace_media"):
             self.assertTrue(callable(getattr(pptwf, sym)))
         schema = get_cli_schema()
-        self.assertEqual(schema["version"], "3.2.0")
+        self.assertEqual(schema["version"], pptwf.__version__)
         raw = json.dumps(schema, ensure_ascii=False)
         self.assertLess(len(raw), 4500, f"Schema too large: {len(raw)}")
         for cmd in ("shapes", "media", "replace-text", "replace-media", "ocli-batch"):

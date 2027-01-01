@@ -24,7 +24,7 @@ from pptwf.ooxml_inspect import (
     _ordered_slide_parts,
     list_slide_shapes,
 )
-from pptwf.zip_io import rewrite_zip_entries_atomic
+from pptwf.zip_io import auto_write_tx, rewrite_zip_entries_atomic
 
 __all__ = [
     "SlideFingerprint",
@@ -130,7 +130,12 @@ def fingerprint_pptx(pptx_path: Path | str) -> tuple[SlideFingerprint, ...]:
 
 def detect_manual_locks(pptx_path: Path | str, manifest: DeckManifest) -> DeckManifest:
     """Promote any slide whose XML or timing hash drifted from manifest to manual-locked."""
-    live = {fp.slide_index: fp for fp in fingerprint_pptx(Path(pptx_path))}
+    path = Path(pptx_path)
+    st = path.stat() if path.is_file() else None
+    vstat = (str(path.resolve()), st.st_ino, st.st_mtime_ns, st.st_size) if st is not None else None
+    if vstat is not None and manifest.verified_stat == vstat:
+        return manifest
+    live = {fp.slide_index: fp for fp in fingerprint_pptx(path)}
     updated: list[SlideEntry] = []
     for entry in manifest.slides:
         fp = live.get(entry.slide_index)
@@ -150,7 +155,7 @@ def detect_manual_locks(pptx_path: Path | str, manifest: DeckManifest) -> DeckMa
                 notes=entry.notes,
             )
         )
-    return DeckManifest(manifest.schema_version, manifest.stream, manifest.deck_id, tuple(updated))
+    return DeckManifest(manifest.schema_version, manifest.stream, manifest.deck_id, tuple(updated), verified_stat=vstat)
 
 
 def graft_slides_raw_zip(
@@ -254,18 +259,20 @@ def patch_slide_text_inplace(
     target = Path(target_pptx)
     if not target.is_file():
         raise InvalidPptxError(f"Target PPTX not found: {target}")
-    if manifest is not None:
-        _assert_not_manual_locked(target, manifest, (slide_index,))
-    with zipfile.ZipFile(target, "r") as zf:
-        part = dict(_ordered_slide_parts(zf)).get(slide_index)
-        if part is None:
-            raise InvalidPptxError(f"Slide {slide_index} out of range")
-        root = ET.fromstring(zf.read(part))
-    sp = _find_target_shape(root, shape_id_or_name)
-    if _is_shape_locked(sp):
-        raise ManualLockError(f"Shape {shape_id_or_name!r} on slide {slide_index} is locked via <a:spLocks>/@lock")
-    _patch_shape_paragraphs(sp, new_text, shape_id_or_name)
-    updated = ET.tostring(root, encoding="utf-8", xml_declaration=True)
-    return graft_slides_raw_zip(
-        target, {slide_index: updated}, manifest=manifest, output_pptx=output_pptx, allow_effect_transplant=True
-    )
+    with auto_write_tx(target, manifest, "patch-text", output_pptx=output_pptx) as tx:
+        eff_manifest = tx.manifest if tx is not None else manifest
+        if eff_manifest is not None:
+            _assert_not_manual_locked(target, eff_manifest, (slide_index,))
+        with zipfile.ZipFile(target, "r") as zf:
+            part = dict(_ordered_slide_parts(zf)).get(slide_index)
+            if part is None:
+                raise InvalidPptxError(f"Slide {slide_index} out of range")
+            root = ET.fromstring(zf.read(part))
+        sp = _find_target_shape(root, shape_id_or_name)
+        if _is_shape_locked(sp):
+            raise ManualLockError(f"Shape {shape_id_or_name!r} on slide {slide_index} is locked via <a:spLocks>/@lock")
+        _patch_shape_paragraphs(sp, new_text, shape_id_or_name)
+        updated = ET.tostring(root, encoding="utf-8", xml_declaration=True)
+        return graft_slides_raw_zip(
+            target, {slide_index: updated}, manifest=eff_manifest, output_pptx=output_pptx, allow_effect_transplant=True
+        )

@@ -98,15 +98,30 @@ def _manifest_snapshot_path(snapshot_pptx: Path) -> Path:
     return snapshot_pptx.with_suffix(".manifest.json")
 
 
-def create_snapshot(config: StreamConfig, *, reason: str = "pre-write") -> SnapshotRecord:
-    """Copy current deck.pptx (and companion manifest if present) into an immutable snapshot."""
+def _link_or_copy(src: Path, dst: Path, *, copy_for_inplace_tool: bool) -> None:
+    if copy_for_inplace_tool:
+        shutil.copy2(src, dst)
+        return
+    try:
+        os.link(src, dst)
+    except OSError:
+        shutil.copy2(src, dst)
+
+
+def create_snapshot(
+    config: StreamConfig,
+    *,
+    reason: str = "pre-write",
+    copy_for_inplace_tool: bool = False,
+) -> SnapshotRecord:
+    """Create immutable snapshot via hardlink (0.3ms) or physical copy for in-place tools."""
     if not config.deck_pptx.is_file():
         raise InvalidPptxError(f"Cannot snapshot missing deck: {config.deck_pptx}")
     now = datetime.now(timezone.utc)
     stamp = now.strftime("%Y%m%dT%H%M%S_%fZ")
     target = config.snapshots_dir / f"snap_{stamp}.pptx"
     config.snapshots_dir.mkdir(parents=True, exist_ok=True)
-    shutil.copy2(config.deck_pptx, target)
+    _link_or_copy(config.deck_pptx, target, copy_for_inplace_tool=copy_for_inplace_tool)
     if config.manifest_path.is_file():
         _atomic_write_bytes(_manifest_snapshot_path(target), config.manifest_path.read_bytes())
     digest = sha256_file(target)

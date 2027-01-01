@@ -1,10 +1,21 @@
-"""pptwf: Pure-Python native PowerPoint workflow engine (v3.2)."""
+"""pptwf: Pure-Python native PowerPoint workflow engine."""
 
 from __future__ import annotations
 
 import importlib
+import importlib.metadata
+import tomllib
+from pathlib import Path
 
-__version__ = "3.2.0"
+
+def _resolve_version() -> str:
+    pyproject = Path(__file__).resolve().parent.parent / "pyproject.toml"
+    if pyproject.is_file():
+        return str(tomllib.loads(pyproject.read_text(encoding="utf-8"))["project"]["version"])
+    return importlib.metadata.version("ppt-workflow")
+
+
+__version__ = _resolve_version()
 
 _EXPORTS: dict[str, tuple[str, str]] = {
     "run_plan": ("pptwf.plan_runner", "run_plan"),
@@ -32,4 +43,6 @@ def __getattr__(name: str) -> object:
     spec = _EXPORTS.get(name)
     if spec is None:
         raise AttributeError(f"module 'pptwf' has no attribute {name!r}")
-    return getattr(importlib.import_module(spec[0]), spec[1])
+    obj = getattr(importlib.import_module(spec[0]), spec[1])
+    globals()[name] = obj
+    return obj

@@ -94,8 +94,12 @@ def load_manifest(manifest_path: Path) -> DeckManifest:
     )
 
 
+def _manifest_snapshot_path(snapshot_pptx: Path) -> Path:
+    return snapshot_pptx.with_suffix(".manifest.json")
+
+
 def create_snapshot(config: StreamConfig, *, reason: str = "pre-write") -> SnapshotRecord:
-    """Copy current deck.pptx into an immutable timestamped snapshot before mutation."""
+    """Copy current deck.pptx (and companion manifest if present) into an immutable snapshot."""
     if not config.deck_pptx.is_file():
         raise InvalidPptxError(f"Cannot snapshot missing deck: {config.deck_pptx}")
     now = datetime.now(timezone.utc)
@@ -103,6 +107,8 @@ def create_snapshot(config: StreamConfig, *, reason: str = "pre-write") -> Snaps
     target = config.snapshots_dir / f"snap_{stamp}.pptx"
     config.snapshots_dir.mkdir(parents=True, exist_ok=True)
     shutil.copy2(config.deck_pptx, target)
+    if config.manifest_path.is_file():
+        _atomic_write_bytes(_manifest_snapshot_path(target), config.manifest_path.read_bytes())
     digest = sha256_file(target)
     return SnapshotRecord(
         snapshot_path=target,
@@ -119,8 +125,40 @@ def list_snapshots(config: StreamConfig) -> tuple[Path, ...]:
     return tuple(sorted(config.snapshots_dir.glob("snap_*.pptx")))
 
 
+def _restore_or_rebuild_manifest(config: StreamConfig, chosen: Path) -> None:
+    companion = _manifest_snapshot_path(chosen)
+    if companion.is_file():
+        _atomic_write_bytes(config.manifest_path, companion.read_bytes())
+        return
+    existing = load_manifest(config.manifest_path) if config.manifest_path.is_file() else None
+    prev_map = {s.slide_index: s for s in existing.slides} if existing else {}
+    entries: list[SlideEntry] = []
+    for fp in fingerprint_pptx(config.deck_pptx):
+        prev = prev_map.get(fp.slide_index)
+        owner: MotionOwner = (
+            prev.motion_owner
+            if (prev is not None and prev.motion_owner != "manual-locked")
+            else "ppt-master"
+        )
+        entries.append(
+            SlideEntry(
+                slide_index=fp.slide_index,
+                slide_part=fp.slide_part,
+                motion_owner=owner,
+                xml_sha256=fp.xml_sha256,
+                timing_sha256=fp.timing_sha256,
+                layout_mode=prev.layout_mode if prev else None,
+                notes=prev.notes if prev else "",
+            )
+        )
+    save_manifest(
+        config.manifest_path,
+        DeckManifest("3.0", config.stream, config.deck_id, tuple(entries)),
+    )
+
+
 def rollback_deck(config: StreamConfig, snapshot_path: Path | None = None) -> SnapshotRecord:
-    """Atomically restore deck.pptx from a chosen or latest snapshot."""
+    """Atomically restore deck.pptx and companion manifest from a chosen or latest snapshot."""
     chosen = snapshot_path
     if chosen is None:
         snaps = list_snapshots(config)
@@ -131,6 +169,7 @@ def rollback_deck(config: StreamConfig, snapshot_path: Path | None = None) -> Sn
         raise InvalidPptxError(f"Snapshot not found: {chosen}")
     data = chosen.read_bytes()
     _atomic_write_bytes(config.deck_pptx, data)
+    _restore_or_rebuild_manifest(config, chosen)
     return SnapshotRecord(
         snapshot_path=chosen,
         sha256=sha256_file(config.deck_pptx),

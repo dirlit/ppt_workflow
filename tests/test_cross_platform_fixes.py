@@ -79,10 +79,11 @@ class TestCrossPlatformAndAuditFixes(unittest.TestCase):
             eng.validate(root / "deck.pptx")
             self.assertEqual(len(seen), 2)
 
-            # Tampered Linux binary is rejected even when Windows hash differs
-            paths.officecli_bin.write_bytes(b"tampered")
-            with self.assertRaises(EngineMissingError):
-                OfficeCliEngine(paths, runner=fake_runner, platform_name="linux", machine="x86_64").validate(root / "deck.pptx")
+            # v3.2: runtime only checks file existence (no SHA-256 hard-block), while setup still detects mismatch
+            paths.officecli_bin.write_bytes(b"upgraded-binary")
+            OfficeCliEngine(paths, runner=fake_runner, platform_name="linux", machine="x86_64").validate(root / "deck.pptx")
+            chk = run_bootstrap(root, local_app_data=local_app, check_only=True, platform_name="linux", machine="x86_64")
+            self.assertEqual(chk.officecli["status"], "SHA256_MISMATCH")
 
     def test_bootstrap_never_reports_false_positive_ok_when_platform_sha256_missing(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

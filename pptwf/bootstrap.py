@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import importlib.util
+import json
 import shutil
 import subprocess
 import sys
@@ -14,7 +15,7 @@ from typing import Callable, Sequence
 
 from pptwf.errors import EngineMissingError
 from pptwf.models import EnginePaths
-from pptwf.paths import load_sidecar_lock, resolve_engine_paths, resolve_officecli_spec, verify_locked_binary
+from pptwf.paths import current_platform_key, load_sidecar_lock, resolve_engine_paths, resolve_officecli_spec, verify_locked_binary
 
 DownloaderFn = Callable[[str, Path], None]
 GitRunnerFn = Callable[[Sequence[str], Path], subprocess.CompletedProcess[str]]
@@ -23,6 +24,7 @@ WhichFn = Callable[[str], str | None]
 
 _PPT_MASTER_REPO = "https://github.com/hugohe3/ppt-master.git"
 _PPT_EFFECTS_REPO = "https://github.com/HY-hue113/ppt-effects.git"
+_OFFICECLI_LATEST_API = "https://api.github.com/repos/iOfficeAI/OfficeCLI/releases/latest"
 
 
 @dataclass(frozen=True)
@@ -40,7 +42,7 @@ class BootstrapReport:
 
 
 def _default_downloader(url: str, dest: Path) -> None:
-    req = urllib.request.Request(url, headers={"User-Agent": "ppt-workflow/3.0.0"})
+    req = urllib.request.Request(url, headers={"User-Agent": "ppt-workflow/3.2.0"})
     with urllib.request.urlopen(req, timeout=60) as resp, dest.open("wb") as out:
         shutil.copyfileobj(resp, out)
 
@@ -61,9 +63,41 @@ def _default_com_probe() -> tuple[bool, str]:
         return False, f"PowerPoint.Application not registered: {exc}"
 
 
-def _resolve_officecli_url(
-    lock_data: dict[str, object], platform_name: str, machine: str | None = None
-) -> tuple[str, str]:
+def _parse_sha256sums(raw_text: str, asset_name: str) -> str:
+    for line in raw_text.splitlines():
+        parts = line.strip().split()
+        if len(parts) >= 2 and parts[-1].lstrip("*") == asset_name and len(parts[0]) == 64:
+            return parts[0].lower()
+    return ""
+
+
+def _resolve_latest_officecli_release(
+    platform_name: str, machine: str | None, downloader: DownloaderFn
+) -> tuple[str, str, str]:
+    """Query GitHub latest OfficeCLI release and return (asset_url, sha256, tag_name)."""
+    key = current_platform_key(platform_name, machine)
+    asset = f"officecli-{'mac' if key.startswith('darwin-') else key.split('-')[0]}-{key.split('-')[1]}"
+    if key.startswith("win-"):
+        asset += ".exe"
+    with tempfile.TemporaryDirectory(prefix="pptwf_rel_") as tmp:
+        meta_path = Path(tmp) / "release.json"
+        downloader(_OFFICECLI_LATEST_API, meta_path)
+        rel = json.loads(meta_path.read_text(encoding="utf-8"))
+        tag = str(rel.get("tag_name") or "latest")
+        assets = {str(a.get("name")): str(a.get("browser_download_url")) for a in rel.get("assets", []) if isinstance(a, dict)}
+        asset_url = assets.get(asset, "")
+        if not asset_url:
+            raise EngineMissingError(f"Latest OfficeCLI release {tag} missing asset {asset}")
+        sha = ""
+        sums_url = assets.get("SHA256SUMS") or assets.get("SHA256SUMS.txt") or ""
+        if sums_url:
+            sums_path = Path(tmp) / "SHA256SUMS"
+            downloader(sums_url, sums_path)
+            sha = _parse_sha256sums(sums_path.read_text(encoding="utf-8", errors="ignore"), asset)
+        return asset_url, sha, tag
+
+
+def _resolve_officecli_url(lock_data: dict[str, object], platform_name: str, machine: str | None = None) -> tuple[str, str]:
     spec = resolve_officecli_spec(lock_data, platform_name=platform_name, machine=machine)
     return spec["downloadUrl"], spec["sha256"]
 
@@ -91,14 +125,21 @@ def _install_officecli(
     platform_name: str,
     downloader: DownloaderFn,
     machine: str | None = None,
+    *,
+    upgrade: bool = False,
 ) -> str | None:
     target = paths.officecli_bin
     if target is None:
         raise EngineMissingError("Cannot resolve OfficeCLI destination path without local_app_data")
-    status = _check_officecli(paths, lock_data, platform_name, machine)
-    if status["status"] == "OK":
+    if not upgrade and _check_officecli(paths, lock_data, platform_name, machine)["status"] == "OK":
         return None
-    url, expected_sha = _resolve_officecli_url(lock_data, platform_name, machine)
+    if upgrade:
+        url, expected_sha, tag = _resolve_latest_officecli_release(platform_name, machine, downloader)
+        action_label = f"upgraded_officecli:{tag}:{target.name}"
+    else:
+        spec = resolve_officecli_spec(lock_data, platform_name=platform_name, machine=machine)
+        url, expected_sha = spec["downloadUrl"], spec["sha256"]
+        action_label = f"installed_officecli:{target.name}"
     if not url:
         raise EngineMissingError("Missing downloadUrl in sidecar.lock.json")
     target.parent.mkdir(parents=True, exist_ok=True)
@@ -113,12 +154,10 @@ def _install_officecli(
     except Exception:
         tmp_path.unlink(missing_ok=True)
         raise
-    return f"installed_officecli:{target.name}"
+    return action_label
 
 
-def _clone_repo(
-    url: str, dest: Path, git_runner: GitRunnerFn, label: str, *, ref: str = ""
-) -> None:
+def _clone_repo(url: str, dest: Path, git_runner: GitRunnerFn, label: str, *, ref: str = "") -> None:
     dest.parent.mkdir(parents=True, exist_ok=True)
     cmd = ["git", "clone", "--depth", "1"]
     if ref:
@@ -126,8 +165,7 @@ def _clone_repo(
     cmd.extend([url, str(dest)])
     proc = git_runner(tuple(cmd), dest.parent)
     if proc.returncode != 0:
-        detail = proc.stderr.strip() or proc.stdout.strip()
-        raise EngineMissingError(f"Failed to clone {label}: {detail}")
+        raise EngineMissingError(f"Failed to clone {label}: {proc.stderr.strip() or proc.stdout.strip()}")
 
 
 def _count_effect_recipes(effects_dir: Path | None) -> int:
@@ -167,8 +205,7 @@ def _read_engine_field(lock_data: dict[str, object], engine_key: str, field: str
 def _run_git_step(cmd: Sequence[str], cwd: Path, git_runner: GitRunnerFn, label: str) -> None:
     proc = git_runner(tuple(cmd), cwd)
     if proc.returncode != 0:
-        detail = proc.stderr.strip() or proc.stdout.strip()
-        raise EngineMissingError(f"Git step failed for {label}: {detail}")
+        raise EngineMissingError(f"Git step failed for {label}: {proc.stderr.strip() or proc.stdout.strip()}")
 
 
 def _effects_needs_export(dest: Path, commit: str, *, refresh: bool) -> bool:
@@ -178,15 +215,6 @@ def _effects_needs_export(dest: Path, commit: str, *, refresh: bool) -> bool:
         return False
     marker = dest / ".pinned_commit"
     return (not marker.is_file()) or marker.read_text(encoding="utf-8").strip() != commit
-
-
-def _clean_legacy_effects_artifacts(dest: Path) -> None:
-    legacy_skill = dest / "SKILL.md"
-    if legacy_skill.is_file():
-        legacy_skill.unlink()
-    legacy_git = dest / ".git"
-    if legacy_git.is_dir():
-        shutil.rmtree(legacy_git, ignore_errors=True)
 
 
 def _export_effects_recipes(dest: Path, git_runner: GitRunnerFn, commit: str) -> None:
@@ -208,7 +236,10 @@ def _export_effects_recipes(dest: Path, git_runner: GitRunnerFn, commit: str) ->
         if target_effects.is_dir():
             shutil.rmtree(target_effects)
         shutil.copytree(src_effects, target_effects)
-        _clean_legacy_effects_artifacts(dest)
+        if (dest / "SKILL.md").is_file():
+            (dest / "SKILL.md").unlink()
+        if (dest / ".git").is_dir():
+            shutil.rmtree(dest / ".git", ignore_errors=True)
         if commit:
             (dest / ".pinned_commit").write_text(commit + "\n", encoding="utf-8")
 
@@ -221,11 +252,12 @@ def _run_install_steps(
     machine: str | None,
     with_effects: bool,
     refresh: bool,
+    upgrade_officecli: bool,
     downloader: DownloaderFn,
     git_runner: GitRunnerFn,
 ) -> list[str]:
     actions: list[str] = []
-    cli_action = _install_officecli(paths, lock_data, platform_name, downloader, machine)
+    cli_action = _install_officecli(paths, lock_data, platform_name, downloader, machine, upgrade=upgrade_officecli)
     if cli_action:
         actions.append(cli_action)
     if paths.ppt_master_dir is not None and not paths.ppt_master_dir.is_dir():
@@ -239,12 +271,13 @@ def _run_install_steps(
 
 
 def run_bootstrap(
-    repo_root: Path,
+    repo_root: Path | str,
     *,
-    local_app_data: Path,
+    local_app_data: Path | str,
     check_only: bool = False,
     with_effects: bool = False,
     refresh: bool = False,
+    upgrade_officecli: bool = False,
     downloader: DownloaderFn | None = None,
     git_runner: GitRunnerFn | None = None,
     com_probe: ComProbeFn | None = None,
@@ -254,22 +287,22 @@ def run_bootstrap(
 ) -> BootstrapReport:
     """Inspect or install external pptwf engines using pure DI."""
     plat = platform_name or sys.platform
-    paths = resolve_engine_paths(repo_root, local_app_data=local_app_data, platform_name=plat, machine=machine)
+    paths = resolve_engine_paths(Path(repo_root), local_app_data=Path(local_app_data), platform_name=plat, machine=machine)
     lock_data = load_sidecar_lock(paths.sidecar_lock) if paths.sidecar_lock else {}
     actions = (
         []
         if check_only
         else _run_install_steps(
             paths, lock_data, platform_name=plat, machine=machine, with_effects=with_effects,
-            refresh=refresh, downloader=downloader or _default_downloader, git_runner=git_runner or _default_git_runner,
+            refresh=refresh, upgrade_officecli=upgrade_officecli,
+            downloader=downloader or _default_downloader, git_runner=git_runner or _default_git_runner,
         )
     )
     pm_ok = bool(paths.ppt_master_dir and paths.ppt_master_dir.is_dir())
     ef_dir = paths.ppt_effects_dir
     ef_ok = bool(ef_dir and ef_dir.is_dir())
     return BootstrapReport(
-        platform=plat,
-        check_only=check_only,
+        platform=plat, check_only=check_only,
         officecli=_check_officecli(paths, lock_data, plat, machine),
         ppt_master={"path": str(paths.ppt_master_dir) if paths.ppt_master_dir else None, "exists": pm_ok, "status": "OK" if pm_ok else "MISSING"},
         ppt_effects={

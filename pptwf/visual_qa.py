@@ -121,7 +121,6 @@ def run_visual_qa(
     max_deck_seconds: float | None = None,
 ) -> QaArtifact:
     """Run L1 static preflight, L2 Shadow-Copy PNG (+ beat PNGs), and L3 sliced CreateVideo."""
-    qa_dir.mkdir(parents=True, exist_ok=True)
     preflight = run_preflight(deck_pptx, font_files=font_files, max_deck_seconds=max_deck_seconds)
     if officecli is not None:
         officecli.validate(deck_pptx)

@@ -13,6 +13,7 @@ import unittest
 from pathlib import Path
 from typing import Sequence
 
+import pptwf
 from pptwf.bootstrap import _resolve_officecli_url, report_to_dict, run_bootstrap
 from pptwf.cli import main as cli_main
 from pptwf.errors import EngineMissingError
@@ -206,7 +207,7 @@ class TestM4BootstrapAndPackaging(unittest.TestCase):
         parsed = tomllib.loads(raw)
         project = parsed["project"]
         self.assertEqual(project["name"], "ppt-workflow")
-        self.assertEqual(project["version"], "3.0.0")
+        self.assertEqual(project["version"], pptwf.__version__)
         self.assertEqual(project["scripts"]["pptwf"], "pptwf.cli:main")
         deps = project["dependencies"]
         win_deps = [d for d in deps if "pywin32" in d]

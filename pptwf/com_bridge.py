@@ -214,12 +214,12 @@ class PowerPointComBridge:
     ) -> tuple[tuple[Path, ...], ComSessionResult]:
         """Export slides via Shadow-Copy headless open; retry non-activating window on black frame."""
         deck_pptx, out_dir = deck_pptx.resolve(), out_dir.resolve()
-        out_dir.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(prefix="pptwf_shadow_") as tmp:
             shadow = Path(tmp) / deck_pptx.name
             shutil.copy2(deck_pptx, shadow)
             retried = False
             with self._session() as (app, self_started, did_quit):
+                out_dir.mkdir(parents=True, exist_ok=True)
                 images = self._export_once(app, shadow, out_dir, width, height, with_window=False)
                 if images and not any(is_frame_non_black(p, frame_reader=self._frame_reader) for p in images):
                     retried = True

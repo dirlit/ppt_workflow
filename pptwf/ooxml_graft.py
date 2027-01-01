@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
+import copy
 import hashlib
-import re
 import zipfile
 from dataclasses import dataclass
 from pathlib import Path
@@ -18,39 +18,30 @@ except ImportError:
 
 from pptwf.errors import InvalidPptxError, ManualLockError
 from pptwf.models import DeckManifest, SlideEntry
+from pptwf.ooxml_inspect import (
+    _extract_shape_text,
+    _is_shape_locked,
+    _ordered_slide_parts,
+    list_slide_shapes,
+)
 from pptwf.zip_io import rewrite_zip_entries_atomic
 
+__all__ = [
+    "SlideFingerprint",
+    "canonicalize_slide_xml",
+    "detect_manual_locks",
+    "extract_timing_bytes",
+    "fingerprint_pptx",
+    "graft_slides_raw_zip",
+    "list_slide_shapes",
+    "patch_slide_text_inplace",
+]
+
 _NS_P = "http://schemas.openxmlformats.org/presentationml/2006/main"
-_NS_R = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
-_NS_REL = "http://schemas.openxmlformats.org/package/2006/relationships"
-_SLIDE_PART_RE = re.compile(r"^ppt/slides/slide(\d+)\.xml$")
-
-
-def _ordered_slide_parts(zf: zipfile.ZipFile) -> list[tuple[int, str]]:
-    """Return (1-based presentation index, zip part path) in sldIdLst order."""
-    names = set(zf.namelist())
-    if "ppt/presentation.xml" in names and "ppt/_rels/presentation.xml.rels" in names:
-        pres = ET.fromstring(zf.read("ppt/presentation.xml"))
-        sld_ids = pres.findall(f".//{{{_NS_P}}}sldId")
-        if sld_ids:
-            rels = ET.fromstring(zf.read("ppt/_rels/presentation.xml.rels"))
-            rid_to_part = {
-                r.attrib["Id"]: (t if (t := r.attrib.get("Target", "").lstrip("/")).startswith("ppt/") else f"ppt/{t}")
-                for r in rels.findall(f"{{{_NS_REL}}}Relationship")
-                if "Id" in r.attrib
-            }
-            ordered = [
-                (pos, part)
-                for pos, el in enumerate(sld_ids, start=1)
-                if (part := rid_to_part.get(el.attrib.get(f"{{{_NS_R}}}id", ""))) in names
-            ]
-            if ordered:
-                return ordered
-    return sorted(
-        (int(m.group(1)), name)
-        for name in names
-        if (m := _SLIDE_PART_RE.match(name)) is not None
-    )
+_NS_A = "http://schemas.openxmlformats.org/drawingml/2006/main"
+_XML_SPACE_ATTR = "{http://www.w3.org/XML/1998/namespace}space"
+_MC_IGNORABLE_ATTR = "{http://schemas.openxmlformats.org/markup-compatibility/2006}Ignorable"
+_TEXT_PRESERVE_TAGS = frozenset({f"{{{_NS_A}}}t", f"{{{_NS_A}}}fld"})
 
 
 @dataclass(frozen=True)
@@ -61,14 +52,6 @@ class SlideFingerprint:
     slide_part: str
     xml_sha256: str
     timing_sha256: str
-
-
-_XML_SPACE_ATTR = "{http://www.w3.org/XML/1998/namespace}space"
-_MC_IGNORABLE_ATTR = "{http://schemas.openxmlformats.org/markup-compatibility/2006}Ignorable"
-_TEXT_PRESERVE_TAGS = frozenset({
-    "{http://schemas.openxmlformats.org/drawingml/2006/main}t",
-    "{http://schemas.openxmlformats.org/drawingml/2006/main}fld",
-})
 
 
 def _sha256_bytes(payload: bytes) -> str:
@@ -119,18 +102,17 @@ def extract_timing_bytes(slide_xml: bytes) -> bytes:
     except ET.ParseError as exc:
         raise InvalidPptxError(f"Invalid slide XML: {exc}") from exc
     timing = root.find(f"{{{_NS_P}}}timing")
-    if timing is None:
-        return b""
-    return _serialize_semantic_digest(timing)
+    return b"" if timing is None else _serialize_semantic_digest(timing)
 
 
-def fingerprint_pptx(pptx_path: Path) -> tuple[SlideFingerprint, ...]:
+def fingerprint_pptx(pptx_path: Path | str) -> tuple[SlideFingerprint, ...]:
     """Compute per-slide semantically canonical XML and <p:timing> SHA-256 fingerprints."""
-    if not pptx_path.is_file():
-        raise InvalidPptxError(f"PPTX not found: {pptx_path}")
+    path = Path(pptx_path)
+    if not path.is_file():
+        raise InvalidPptxError(f"PPTX not found: {path}")
     results: list[SlideFingerprint] = []
     try:
-        with zipfile.ZipFile(pptx_path, "r") as zf:
+        with zipfile.ZipFile(path, "r") as zf:
             for idx, part in _ordered_slide_parts(zf):
                 raw = zf.read(part)
                 results.append(
@@ -142,26 +124,20 @@ def fingerprint_pptx(pptx_path: Path) -> tuple[SlideFingerprint, ...]:
                     )
                 )
     except zipfile.BadZipFile as exc:
-        raise InvalidPptxError(f"Corrupt PPTX archive: {pptx_path}") from exc
+        raise InvalidPptxError(f"Corrupt PPTX archive: {path}") from exc
     return tuple(results)
 
 
-def detect_manual_locks(
-    pptx_path: Path,
-    manifest: DeckManifest,
-) -> DeckManifest:
+def detect_manual_locks(pptx_path: Path | str, manifest: DeckManifest) -> DeckManifest:
     """Promote any slide whose XML or timing hash drifted from manifest to manual-locked."""
-    live = {fp.slide_index: fp for fp in fingerprint_pptx(pptx_path)}
+    live = {fp.slide_index: fp for fp in fingerprint_pptx(Path(pptx_path))}
     updated: list[SlideEntry] = []
     for entry in manifest.slides:
         fp = live.get(entry.slide_index)
         if fp is None:
             updated.append(entry)
             continue
-        drifted = (
-            fp.xml_sha256 != entry.xml_sha256
-            or fp.timing_sha256 != entry.timing_sha256
-        )
+        drifted = fp.xml_sha256 != entry.xml_sha256 or fp.timing_sha256 != entry.timing_sha256
         owner = "manual-locked" if drifted else entry.motion_owner
         updated.append(
             SlideEntry(
@@ -174,107 +150,112 @@ def detect_manual_locks(
                 notes=entry.notes,
             )
         )
-    return DeckManifest(
-        schema_version=manifest.schema_version,
-        stream=manifest.stream,
-        deck_id=manifest.deck_id,
-        slides=tuple(updated),
-    )
+    return DeckManifest(manifest.schema_version, manifest.stream, manifest.deck_id, tuple(updated))
 
 
 def graft_slides_raw_zip(
-    target_pptx: Path,
+    target_pptx: Path | str,
     replacements: Mapping[int, bytes],
     *,
     manifest: DeckManifest | None = None,
-    output_pptx: Path | None = None,
+    output_pptx: Path | str | None = None,
 ) -> Path:
     """Replace only requested slide XML payloads while copying all other ZIP entries verbatim."""
-    if not target_pptx.is_file():
-        raise InvalidPptxError(f"Target PPTX not found: {target_pptx}")
+    target = Path(target_pptx)
+    if not target.is_file():
+        raise InvalidPptxError(f"Target PPTX not found: {target}")
     if manifest is not None:
-        _assert_not_manual_locked(target_pptx, manifest, replacements.keys())
-
-    with zipfile.ZipFile(target_pptx, "r") as zf:
+        _assert_not_manual_locked(target, manifest, replacements.keys())
+    with zipfile.ZipFile(target, "r") as zf:
         idx_to_part = dict(_ordered_slide_parts(zf))
     part_map = {idx_to_part.get(idx, f"ppt/slides/slide{idx}.xml"): xml for idx, xml in replacements.items()}
-    dest = output_pptx or target_pptx
-    return rewrite_zip_entries_atomic(target_pptx, dest, part_map, prefix=".graft_")
+    dest = Path(output_pptx) if output_pptx is not None else target
+    return rewrite_zip_entries_atomic(target, dest, part_map, prefix=".graft_")
 
 
-def _assert_not_manual_locked(
-    pptx_path: Path,
-    manifest: DeckManifest,
-    target_indices: object,
-) -> None:
+def _assert_not_manual_locked(pptx_path: Path, manifest: DeckManifest, target_indices: object) -> None:
     checked = detect_manual_locks(pptx_path, manifest)
     locked = {s.slide_index for s in checked.slides if s.motion_owner == "manual-locked"}
     for idx in target_indices:  # type: ignore[attr-defined]
         if idx in locked:
-            raise ManualLockError(
-                f"Slide {idx} is manual-locked; AI overwrite refused to protect user edits"
-            )
-
-
-_NS_A = "http://schemas.openxmlformats.org/drawingml/2006/main"
-_LOCK_ATTRS = frozenset(
-    {"noMove", "noChangeShapeType", "noSelect", "noTextEdit", "noResize", "noRot", "noEditPoints", "noGrp", "noUngrp"}
-)
-
-
-def _is_shape_locked(sp: ET.Element) -> bool:
-    """Return True if shape has native <a:spLocks> or @lock marker in name/descr."""
-    cnv = sp.find(f".//{{{_NS_P}}}cNvPr")
-    if cnv is not None:
-        marker = f"{cnv.attrib.get('name', '')} {cnv.attrib.get('descr', '')}".lower()
-        if "@lock" in marker:
-            return True
-    locks = sp.find(f".//{{{_NS_A}}}spLocks")
-    if locks is None:
-        return False
-    return any(
-        locks.attrib.get(attr, "").lower() in {"1", "true"}
-        for attr in _LOCK_ATTRS
-    )
+            raise ManualLockError(f"Slide {idx} is manual-locked; AI overwrite refused to protect user edits")
 
 
 def _find_target_shape(root: ET.Element, shape_id_or_name: str | int) -> ET.Element:
     key = str(shape_id_or_name)
+    candidates: list[tuple[str, str, str]] = []
     for sp in root.iter(f"{{{_NS_P}}}sp"):
         cnv = sp.find(f"./{{{_NS_P}}}nvSpPr/{{{_NS_P}}}cNvPr")
-        if cnv is not None and (cnv.attrib.get("id") == key or cnv.attrib.get("name") == key):
+        if cnv is None:
+            continue
+        sid, name = cnv.attrib.get("id", ""), cnv.attrib.get("name", "")
+        if sid == key or name == key:
             return sp
-    raise InvalidPptxError(f"Shape {shape_id_or_name!r} not found on slide")
+        candidates.append((sid, name, _extract_shape_text(sp)[:30]))
+    raise InvalidPptxError(f"Shape {shape_id_or_name!r} not found on slide; candidates={candidates}")
+
+
+def _set_paragraph_text(p: ET.Element, line: str) -> None:
+    runs = p.findall(f"{{{_NS_A}}}r")
+    if runs:
+        t_el = runs[0].find(f"{{{_NS_A}}}t")
+        if t_el is None:
+            t_el = ET.SubElement(runs[0], f"{{{_NS_A}}}t")
+        t_el.text = line
+        for extra in runs[1:]:
+            for t in extra.findall(f"{{{_NS_A}}}t"):
+                t.text = ""
+        return
+    new_run = ET.Element(f"{{{_NS_A}}}r")
+    end_rpr = p.find(f"{{{_NS_A}}}endParaRPr")
+    if end_rpr is not None:
+        rpr = ET.SubElement(new_run, f"{{{_NS_A}}}rPr", dict(end_rpr.attrib))
+        for child in end_rpr:
+            rpr.append(copy.deepcopy(child))
+    ET.SubElement(new_run, f"{{{_NS_A}}}t").text = line
+    insert_idx = list(p).index(end_rpr) if end_rpr is not None else len(p)
+    p.insert(insert_idx, new_run)
+
+
+def _patch_shape_paragraphs(sp: ET.Element, new_text: str, label: str | int) -> None:
+    tx = sp.find(f"./{{{_NS_P}}}txBody")
+    paras = list(tx.findall(f"{{{_NS_A}}}p")) if tx is not None else []
+    if tx is None or not paras or not list(sp.iter(f"{{{_NS_A}}}t")):
+        raise InvalidPptxError(f"Shape {label!r} has no <a:t> text runs")
+    lines = new_text.split("\n")
+    while len(paras) < len(lines):
+        clone = copy.deepcopy(paras[-1])
+        tx.append(clone)
+        paras.append(clone)
+    while len(paras) > len(lines):
+        tx.remove(paras.pop())
+    for p, line in zip(paras, lines):
+        _set_paragraph_text(p, line)
 
 
 def patch_slide_text_inplace(
-    target_pptx: Path,
+    target_pptx: Path | str,
     slide_index: int,
     shape_id_or_name: str | int,
     new_text: str,
     *,
     manifest: DeckManifest | None = None,
-    output_pptx: Path | None = None,
+    output_pptx: Path | str | None = None,
 ) -> Path:
-    """In-place replace <a:t> text while preserving cNvPr/@id, <a:rPr>, and <a:spLocks>."""
-    if not target_pptx.is_file():
-        raise InvalidPptxError(f"Target PPTX not found: {target_pptx}")
+    """Paragraph-aware in-place text update preserving cNvPr/@id, <a:pPr>, <a:rPr>, and <a:spLocks>."""
+    target = Path(target_pptx)
+    if not target.is_file():
+        raise InvalidPptxError(f"Target PPTX not found: {target}")
     if manifest is not None:
-        _assert_not_manual_locked(target_pptx, manifest, (slide_index,))
-    with zipfile.ZipFile(target_pptx, "r") as zf:
-        idx_to_part = dict(_ordered_slide_parts(zf))
-        part = idx_to_part.get(slide_index)
+        _assert_not_manual_locked(target, manifest, (slide_index,))
+    with zipfile.ZipFile(target, "r") as zf:
+        part = dict(_ordered_slide_parts(zf)).get(slide_index)
         if part is None:
             raise InvalidPptxError(f"Slide {slide_index} out of range")
         root = ET.fromstring(zf.read(part))
     sp = _find_target_shape(root, shape_id_or_name)
     if _is_shape_locked(sp):
         raise ManualLockError(f"Shape {shape_id_or_name!r} on slide {slide_index} is locked via <a:spLocks>/@lock")
-    text_nodes = list(sp.iter(f"{{{_NS_A}}}t"))
-    if not text_nodes:
-        raise InvalidPptxError(f"Shape {shape_id_or_name!r} has no <a:t> text runs")
-    text_nodes[0].text = new_text
-    for extra in text_nodes[1:]:
-        extra.text = ""
+    _patch_shape_paragraphs(sp, new_text, shape_id_or_name)
     updated = ET.tostring(root, encoding="utf-8", xml_declaration=True)
-    return graft_slides_raw_zip(target_pptx, {slide_index: updated}, manifest=manifest, output_pptx=output_pptx)
+    return graft_slides_raw_zip(target, {slide_index: updated}, manifest=manifest, output_pptx=output_pptx)

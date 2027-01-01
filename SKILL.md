@@ -1,26 +1,26 @@
 ---
 name: ppt-workflow-v3
-description: Native PowerPoint + open-source motion arsenal workflow (pure Python pptwf CLI v3.1).
+description: Native PowerPoint + open-source motion arsenal workflow (pure Python pptwf CLI v3.2.0).
 ---
-# 幻灯工坊 v3.1 (`pptwf`) 主技能入口
+# 幻灯工坊 v3.2.0 (`pptwf`) 主技能入口
 
 唯一真源：`workspaces/{research,competition,template}/decks/<id>/deck.pptx` + `deck.manifest.json`。
 禁止引入 Node/TS、自研画布、假 `DeckIR` 或常驻 PPT MCP；禁止修改外置 `ppt-master` 源码或注册其 `SKILL.md`。
 
-## 默认零翻源码工作流（Zero-Grep AX，禁止先 grep `pptwf/*.py`）
-1. **首轮拉契约**：运行 `pptwf schema`（`<100ms`），直接获取全部 17 条 CLI 与 `plan.json` 动作定义。
-2. **盘点素材**：运行 `pptwf ingest <files...>`，获取 `resolved_effect_dirs` 与纯矢量/摄影路由。
-3. **声明式编排**：写出 `plan.json` 并运行 `pptwf run plan.json`（单进程 + 写前自动快照），按序执行 `svg_build` → `transplant`（支持 `effect_id` 如 `"016_sweep_glow"` 自动解析）→ `patch_text` → `transition`（纯 `lxml` `<50ms`）→ `stage3_batch`（单次 `officecli batch`）→ `preflight` / `qa` / `reload`。
+## 职责边界（瘦身归位）
+- **通用 PowerPoint 编辑**：查 `officecli help pptx`，全部通过受保护透传 **`pptwf ocli-batch <deck.pptx> <commands.json>`**（或 `plan.json` 的 `stage3_batch.commands`）执行 `add/set/remove/move/swap/query`；自动走唯一写盘事务门、伴生快照、锁校验与非目标页 RAW ZIP 隔离。
+- **`pptwf` 4 项上游做不到的特种能力**：
+  1. **零翻包结构/媒体透视**：`pptwf shapes`（递归 `<p:grpSp>` 仿射换算 `abs_box_emu` + `off_slide`）与 `pptwf media`（共享底图与前景图盘点）。
+  2. **跨页平滑副本同步改字**：`pptwf replace-text`（`exact`/`substring`/`--dry-run`，自动命中组合与画布外副本，保 `<a:rPr>`，锁页整批 fail-fast）。
+  3. **底图/图片精准替换**：`pptwf replace-media`（`--media-part` 原地换共享底图不膨胀；`--slide N --target bg|ID` 克隆独立媒体不误伤共享页）。
+  4. **独立母版移植、毫秒转场与字体/OOXML 体检**：`pptwf transplant`、`pptwf transition`（`--dur-ms`）、`pptwf preflight`（含本机缺失字体 `MISSING_FONT` 审计）。
 
-## 原子 CLI 速查（单步调用）
-- `pptwf setup [--check-only] [--with-effects]`：安装并 SHA-256 验签外置引擎，或只读体检。
-- `pptwf transplant <deck.pptx> (--effect-id ID | --source-pptx FILE) [--target-slide N] [--layout-mode isolated_layout]`：独立母版/主题整页移植。
-- `pptwf patch-text <deck.pptx> --slide N --shape <id|name> --text <str>`：遵循 `<a:spLocks>`/`@lock` 原地改字。
-- `pptwf transition <deck.pptx> --slide N --transition morph|fade|push|wipe|cut|none`：纯 `lxml` 单遍写转场（零 `!!` 污染、零跨页改写）。
-- `pptwf build` / `graft` / `unlock` / `preflight [--with-officecli]` / `qa [--live]` / `reload` / `rollback` / `distill` / `style-clone` / `manim-slice`。
-- Python 顶层门面：`from pptwf import run_plan, get_cli_schema, transplant_effect_slide, patch_slide_text_inplace, set_slide_transition, ...`（`__version__ == "3.1.0"`）。
+## 默认零翻源码工作流（Zero-Grep AX）
+1. **首轮拉契约**：运行 `pptwf schema`（`<100ms`），获取全部 CLI 与 `plan.json` 动作定义；通用元素属性查 `officecli help pptx`。
+2. **盘点素材与结构**：运行 `pptwf ingest <files...>`、`pptwf shapes <deck.pptx>`、`pptwf media <deck.pptx>`、`pptwf preflight <deck.pptx>`。
+3. **声明式编排**：写 `plan.json` 并运行 `pptwf run plan.json`（单进程 + 唯一写盘事务门），按序执行 `svg_build` → `transplant` → `patch_text` / `replace_text` / `replace_media` → `transition` → `stage3_batch`（支持 `actions` 与受保护原生 `commands`）→ `preflight` / `qa` / `reload`。
 
-## 安全、不可变快照与按需加载
-- 每次写盘前必落不可变快照 `snapshots/snap_<ts>.pptx`，随时 `pptwf rollback` 比特级还原。
-- 手改页经 Clark 语义树哈希自动晋升 `manual-locked`（抗外部 `OfficeCLI` `xmlns` 上提误锁），AI 改其他页采用 RAW ZIP 字节直拷；真机 `pres.Saved == False` 必抛 `DirtyUserSessionError`，`Presentations.Count > 0` 绝不 `app.Quit()`。
-- 按需加载：`docs/art-references/`（仅读单流 1 份）、外置 `assets/ppt-effects/effects/<NNN>_*/` 或 `recipes/<name>/recipe.md`（仅读命中配方）、`docs/rules/sci-diagram-card.md`。
+## 事务门、伴生快照与工具升级
+- 所有写入口（`transplant` / `patch-text` / `replace-text` / `replace-media` / `ocli-batch` / `transition` / `graft` / `run` / `build`）均自动探测同目录 `deck.manifest.json`：写前检锁并落伴生快照，写后同步写回；`pptwf rollback` 比特级还原。
+- 运行期不再对 OfficeCLI 做 SHA-256 硬拦截；`pptwf setup --upgrade-officecli` 可拉取 GitHub 最新 Release 并按官方 `SHA256SUMS` 校验防损坏。
+- 按需加载：`docs/art-references/`（仅读单流 1 份）、外置 `assets/ppt-effects/effects/<NNN>_*/` 或 `recipes/<name>/recipe.md`、`docs/rules/sci-diagram-card.md`。

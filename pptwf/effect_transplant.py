@@ -40,12 +40,14 @@ _EXT_MIME: Mapping[str, str] = {
 
 
 def transplant_effect_slide(
-    target_pptx: Path,
+    target_pptx: Path | str,
     spec: TransplantSpec,
     *,
     output_pptx: Path | None = None,
 ) -> tuple[Path, int]:
     """Transplant one full slide with OPC rels, timing spid remap, and font bindings."""
+    target_pptx = Path(target_pptx)
+    output_pptx = Path(output_pptx) if output_pptx is not None else None
     if not target_pptx.is_file() or not spec.source_pptx.is_file():
         raise InvalidPptxError("Both target_pptx and source_pptx must exist")
 

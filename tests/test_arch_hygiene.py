@@ -19,7 +19,9 @@ LAYER_MAP: dict[str, int] = {
     "sfnt_check": 1,
     "preflight": 1,
     "workspace": 2,
+    "ooxml_inspect": 2,
     "ooxml_graft": 2,
+    "ooxml_edit": 2,
     "ooxml_guard": 2,
     "transitions": 2,
     "master_clone": 2,
@@ -34,6 +36,7 @@ LAYER_MAP: dict[str, int] = {
     "bootstrap": 4,
     "pipeline": 4,
     "plan_runner": 4,
+    "cli_edit": 5,
     "cli": 5,
     "__main__": 6,
 }

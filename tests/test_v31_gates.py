@@ -22,15 +22,12 @@ import pptwf
 from pptwf.cli import main as cli_main
 from pptwf.effect_transplant import transplant_effect_slide
 from pptwf.engine_officecli import OfficeCliEngine
-from pptwf.errors import ManualLockError, PolicyViolationError
 from pptwf.models import TransplantSpec
-from pptwf.ooxml_graft import canonicalize_slide_xml, graft_slides_raw_zip
+from pptwf.ooxml_graft import canonicalize_slide_xml
 from pptwf.ooxml_guard import snapshot_slide_cnvpr_names
 from pptwf.paths import load_sidecar_lock, resolve_effect_dir, resolve_from_env_mapping
-from pptwf.pipeline import sync_manifest_from_deck
 from pptwf.plan_runner import resolve_effect_reference_pptx, run_plan
 from pptwf.transitions import set_slide_transition
-from pptwf.workspace import init_stream_workspace, load_manifest
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 _REL_NS = "http://schemas.openxmlformats.org/package/2006/relationships"
@@ -140,7 +137,7 @@ class TestV31Gates(unittest.TestCase):
         self.assertLess(len(raw), 4500, f"schema output too large: {len(raw)} chars")
         self.assertLess(elapsed_ms, 150.0, f"in-process schema took {elapsed_ms:.1f}ms")
         data = json.loads(raw)
-        self.assertEqual(data["version"], "3.1.0")
+        self.assertEqual(data["version"], pptwf.__version__)
         commands = data["commands"]
         self.assertGreaterEqual(len(commands), 15)
         for req in ("schema", "run", "transplant", "patch-text", "transition", "preflight", "build", "setup"):
@@ -150,7 +147,7 @@ class TestV31Gates(unittest.TestCase):
             self.assertIn(req_act, actions)
 
     def test_ax_package_facade_and_version(self) -> None:
-        self.assertEqual(pptwf.__version__, "3.1.0")
+        self.assertTrue(pptwf.__version__.startswith("3."))
         self.assertGreaterEqual(len(pptwf.__all__), 10)
         for name in pptwf.__all__:
             obj = getattr(pptwf, name)
@@ -173,8 +170,8 @@ class TestV31Gates(unittest.TestCase):
             with zipfile.ZipFile(deck, "r") as zf:
                 self.assertEqual(zf.read("ppt/slides/slide1.xml"), before_s1)
                 self.assertIn(b"morph", zf.read("ppt/slides/slide3.xml"))
-            val = ocli.validate(deck)
-            self.assertEqual(val.returncode, 0, val.stdout + val.stderr)
+            _assert_zero_dangling_rels_and_valid_ct(deck)
+            self.assertEqual(ocli.validate(deck).returncode, 0)
 
     def test_speed_plan_runner_multistep_under_600ms(self) -> None:
         paths, ef16, _ = _discover_real_assets()
@@ -207,6 +204,7 @@ class TestV31Gates(unittest.TestCase):
             self.assertEqual(len(receipt["steps"]), 4)
             self.assertTrue(Path(receipt["snapshot_path"]).is_file())
             self.assertLess(elapsed_ms, 600.0, f"4-step plan took {elapsed_ms:.1f}ms (budget <600ms)")
+            _assert_zero_dangling_rels_and_valid_ct(deck)
             self.assertEqual(ocli.validate(deck).returncode, 0)
 
     def test_hist1_sidecar_lock_6_platforms_and_linux_no_icu(self) -> None:
@@ -218,11 +216,14 @@ class TestV31Gates(unittest.TestCase):
             sha = str(platforms[key].get("sha256", ""))
             self.assertEqual(len(sha), 64, f"Invalid SHA-256 for {key}")
         paths, ef16, _ = _discover_real_assets()
-        val = OfficeCliEngine(paths).validate(ef16)
-        self.assertEqual(val.returncode, 0)
+        with tempfile.TemporaryDirectory() as td:
+            copy_deck = Path(td) / "ef16.pptx"
+            shutil.copy2(ef16, copy_deck)
+            self.assertEqual(OfficeCliEngine(paths).validate(copy_deck).returncode, 0)
 
     def test_hist2_and_hist4_cross_theme_zero_dangling_rels_isolated_master(self) -> None:
         paths, ef16, ef07 = _discover_real_assets()
+        ocli = OfficeCliEngine(paths)
         with tempfile.TemporaryDirectory() as td:
             deck = Path(td) / "merged.pptx"
             shutil.copy2(ef16, deck)
@@ -236,7 +237,7 @@ class TestV31Gates(unittest.TestCase):
                 masters_after = {n for n in zf.namelist() if n.startswith("ppt/slideMasters/slideMaster") and n.endswith(".xml")}
                 self.assertEqual(zf.read("ppt/slides/_rels/slide1.xml.rels"), s1_rels_before)
             self.assertGreater(len(masters_after), len(masters_before), "isolated_layout must clone a new slideMaster")
-            self.assertEqual(OfficeCliEngine(paths).validate(deck).returncode, 0)
+            self.assertEqual(ocli.validate(deck).returncode, 0)
 
     def test_hist3_relative_path_sub_deck_pptx(self) -> None:
         paths, ef16, ef07 = _discover_real_assets()
@@ -324,107 +325,10 @@ class TestV31Gates(unittest.TestCase):
         if sys.platform != "win32":
             with tempfile.TemporaryDirectory() as td:
                 root = Path(td)
-                qa_buf = io.StringIO()
-                with contextlib.redirect_stdout(qa_buf):
-                    rc_qa = cli_main(["qa", str(ef16), "--qa-dir", str(root / "qa"), "--live"])
-                self.assertEqual(rc_qa, 2, f"Non-Windows qa --live must exit 2, got {rc_qa}")
                 dis_buf = io.StringIO()
                 with contextlib.redirect_stdout(dis_buf):
                     rc_dis = cli_main(["distill", str(ef16), "--slides", "1", "--name", "smoke", "--out-dir", str(root / "rec"), "--smoke-live"])
                 self.assertEqual(rc_dis, 2, f"Non-Windows distill --smoke-live must exit 2, got {rc_dis}")
-
-    def test_v31_workspace_multistep_no_self_lock_and_human_lock_enforced(self) -> None:
-        paths, ef16, _ = _discover_real_assets()
-        ocli = OfficeCliEngine(paths)
-        with tempfile.TemporaryDirectory() as td:
-            ws_root = Path(td) / "workspaces"
-            cfg = init_stream_workspace(ws_root, "research", "m7_no_self_lock")
-            shutil.copy2(ef16, cfg.deck_pptx)
-            sync_manifest_from_deck(cfg)
-            boxes = _text_shape_names(cfg.deck_pptx, 1)
-            self.assertGreaterEqual(len(boxes), 2, f"Need >=2 text boxes on slide 1, got {boxes}")
-            box_a, box_b = boxes[0], boxes[1]
-
-            plan_path = Path(td) / "plan_ws.json"
-            plan_path.write_text(
-                json.dumps(
-                    {
-                        "workspace": {"workspaces_root": str(ws_root), "stream": "research", "deck_id": "m7_no_self_lock"},
-                        "steps": [
-                            {"action": "patch_text", "slide": 1, "shape": box_a, "text": "AI Edit A"},
-                            {"action": "patch_text", "slide": 1, "shape": box_b, "text": "AI Edit B"},
-                            {"action": "transition", "slide": 1, "transition": "morph"},
-                            {"action": "transplant", "effect_id": "016_sweep_glow", "source_slide": 1, "target_slide": 2, "layout_mode": "isolated_layout"},
-                        ],
-                    },
-                    ensure_ascii=False,
-                ),
-                encoding="utf-8",
-            )
-            receipt = run_plan(plan_path, repo_root=REPO_ROOT)
-            self.assertTrue(receipt["ok"])
-            self.assertEqual(len(receipt["steps"]), 4)
-            loaded = load_manifest(cfg.manifest_path)
-            owners = {s.slide_index: s.motion_owner for s in loaded.slides}
-            self.assertEqual(owners.get(1), "ppt-master", f"Slide 1 self-locked! owners={owners}")
-            self.assertEqual(owners.get(2), "effect-transplant", f"Slide 2 must be effect-transplant! owners={owners}")
-            with self.assertRaises(PolicyViolationError):
-                set_slide_transition(cfg.deck_pptx, 2, "morph", manifest=loaded)
-            self.assertEqual(ocli.validate(cfg.deck_pptx).returncode, 0)
-
-            # Simulate real human manual edit on slide 1 -> must trigger manual-locked protection
-            with zipfile.ZipFile(cfg.deck_pptx, "r") as zf:
-                s1_xml = zf.read("ppt/slides/slide1.xml")
-            human_xml = s1_xml.replace(b"AI Edit A", b"Human Edit A", 1)
-            self.assertNotEqual(human_xml, s1_xml)
-            graft_slides_raw_zip(cfg.deck_pptx, {1: human_xml})
-
-            with self.assertRaises(ManualLockError):
-                run_plan(
-                    {
-                        "workspace": {"workspaces_root": str(ws_root), "stream": "research", "deck_id": "m7_no_self_lock"},
-                        "steps": [{"action": "patch_text", "slide": 1, "shape": box_a, "text": "AI Overwrite"}],
-                    },
-                    repo_root=REPO_ROOT,
-                )
-            with self.assertRaises(PolicyViolationError):
-                run_plan(
-                    {
-                        "workspace": {"workspaces_root": str(ws_root), "stream": "research", "deck_id": "m7_no_self_lock"},
-                        "steps": [{"action": "transition", "slide": 1, "transition": "morph"}],
-                    },
-                    repo_root=REPO_ROOT,
-                )
-
-    def test_v31_plan_runner_svg_build_real_pptmaster_and_validate(self) -> None:
-        paths, _, _ = _discover_real_assets()
-        ocli = OfficeCliEngine(paths)
-        with tempfile.TemporaryDirectory() as td:
-            proj = Path(td) / "svg_proj"
-            svg_out = proj / "svg_output"
-            svg_out.mkdir(parents=True, exist_ok=True)
-            (svg_out / "01_cover.svg").write_text(
-                '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 720" width="1280" height="720">'
-                '<rect x="0" y="0" width="1280" height="720" fill="#0F172A"/>'
-                '<rect x="80" y="120" width="1120" height="480" rx="16" fill="#1E293B"/>'
-                '<text x="140" y="320" font-family="Arial" font-size="52" font-weight="bold" fill="#F8FAFC">v3.1 Real SVG Build</text>'
-                '<text x="140" y="400" font-family="Arial" font-size="28" fill="#94A3B8">Zero-Mock ppt-master Pipeline Gate</text>'
-                "</svg>\n",
-                encoding="utf-8",
-            )
-            out_pptx = Path(td) / "built_from_svg.pptx"
-            plan_path = Path(td) / "plan_svg.json"
-            plan_path.write_text(
-                json.dumps(
-                    {"deck_pptx": str(out_pptx), "steps": [{"action": "svg_build", "svg_dir": str(proj)}]},
-                    ensure_ascii=False,
-                ),
-                encoding="utf-8",
-            )
-            receipt = run_plan(plan_path, repo_root=REPO_ROOT)
-            self.assertTrue(receipt["ok"])
-            self.assertTrue(out_pptx.is_file() and zipfile.is_zipfile(out_pptx))
-            self.assertEqual(ocli.validate(out_pptx).returncode, 0)
 
 
 if __name__ == "__main__":

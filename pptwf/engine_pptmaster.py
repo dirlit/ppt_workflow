@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import subprocess
+import sys
 import zipfile
 from dataclasses import dataclass
 from pathlib import Path
@@ -37,12 +38,25 @@ class PptMasterResult:
 
 
 def _default_runner(cmd: Sequence[str], cwd: Path) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(
-        list(cmd),
-        cwd=str(cwd),
-        capture_output=True,
-        text=True,
-        check=False,
+    return subprocess.run(list(cmd), cwd=str(cwd), capture_output=True, text=True, check=False)
+
+
+def _resolve_project_dir(path: Path, *, require_svgs: bool = True) -> Path:
+    """Resolve either project root (containing svg_output/*.svg) or svg_output dir itself."""
+    resolved = path.resolve()
+    if not resolved.is_dir():
+        raise InvalidPptxError(
+            f"SVG project directory not found: {resolved}; expected a project root containing svg_output/*.svg"
+        )
+    sub = resolved / "svg_output"
+    if sub.is_dir() and any(sub.glob("*.svg")):
+        return resolved
+    if any(resolved.glob("*.svg")) and not sub.is_dir() and (resolved.parent / "svg_output").is_dir():
+        return resolved.parent
+    if not require_svgs:
+        return resolved
+    raise InvalidPptxError(
+        f"No *.svg files found under {resolved / 'svg_output'}; pass a project root containing svg_output/*.svg"
     )
 
 
@@ -53,7 +67,7 @@ class PptMasterEngine:
         self,
         paths: EnginePaths,
         *,
-        python_exe: str = "python",
+        python_exe: str = sys.executable,
         runner: RunnerFn | None = None,
     ) -> None:
         self._paths = paths
@@ -63,9 +77,7 @@ class PptMasterEngine:
     def _require_engine_dir(self) -> Path:
         engine_dir = self._paths.ppt_master_dir
         if engine_dir is None or not engine_dir.is_dir():
-            raise EngineMissingError(
-                "External ppt-master v8.2 directory not configured or missing"
-            )
+            raise EngineMissingError("External ppt-master v8.2 directory not configured or missing")
         return engine_dir
 
     def _run_tool(
@@ -84,22 +96,11 @@ class PptMasterEngine:
         if proc.returncode != 0:
             detail = proc.stderr.strip() or proc.stdout.strip()
             raise PptwfError(f"ppt-master failed ({proc.returncode}): {detail}", code="PPT_MASTER_FAILED")
-        return PptMasterResult(
-            command=cmd,
-            returncode=proc.returncode,
-            stdout=proc.stdout,
-            stderr=proc.stderr,
-            output_path=output_path,
-        )
+        return PptMasterResult(cmd, proc.returncode, proc.stdout, proc.stderr, output_path)
 
-    def check_svg_quality(
-        self,
-        project_dir: Path,
-        *,
-        quick_generate: bool = True,
-    ) -> PptMasterResult:
+    def check_svg_quality(self, project_dir: Path, *, quick_generate: bool = True) -> PptMasterResult:
         """Run ppt-master final SVG quality checker to generate export receipt."""
-        project_dir = project_dir.resolve()
+        project_dir = _resolve_project_dir(project_dir, require_svgs=self._runner is _default_runner)
         args = [str(project_dir), "--canonical-authoring", "--stage", "final", "--receipt", "json"]
         if quick_generate:
             args.insert(1, "--quick-generate")
@@ -118,7 +119,8 @@ class PptMasterEngine:
         primary_language: str = "zh-CN",
     ) -> PptMasterResult:
         """Compile SVG project directory to native DrawingML PPTX via ppt-master."""
-        project_dir, output_pptx = project_dir.resolve(), output_pptx.resolve()
+        project_dir = _resolve_project_dir(project_dir, require_svgs=self._runner is _default_runner)
+        output_pptx = output_pptx.resolve()
         use_quick = (not (project_dir / "spec_lock.md").is_file()) if quick_generate is None else quick_generate
         if use_quick:
             self.check_svg_quality(project_dir, quick_generate=True)
@@ -136,11 +138,7 @@ class PptMasterEngine:
     def clone_reference(self, reference_pptx: Path, output_dir: Path) -> PptMasterResult:
         """Extract reference template structure to SVG via ppt-master without mutating source."""
         reference_pptx, output_dir = reference_pptx.resolve(), output_dir.resolve()
-        return self._run_tool(
-            "pptx_to_svg.py",
-            [str(reference_pptx), "-o", str(output_dir)],
-            output_path=output_dir,
-        )
+        return self._run_tool("pptx_to_svg.py", [str(reference_pptx), "-o", str(output_dir)], output_path=output_dir)
 
     def validate_opc(self, pptx_path: Path) -> PptMasterResult:
         """Run ppt-master OPC package structural validation."""

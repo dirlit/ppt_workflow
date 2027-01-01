@@ -16,23 +16,25 @@ from pptwf.models import EnginePaths
 SHA256_CHUNK_SIZE = 65536
 
 
-def sha256_file(path: Path) -> str:
+def sha256_file(path: Path | str) -> str:
     """Return lowercase hex SHA-256 digest of a file."""
-    if not path.is_file():
-        raise EngineMissingError(f"File not found for hashing: {path}")
+    p = Path(path)
+    if not p.is_file():
+        raise EngineMissingError(f"File not found for hashing: {p}")
     digest = hashlib.sha256()
-    with path.open("rb") as handle:
+    with p.open("rb") as handle:
         while chunk := handle.read(SHA256_CHUNK_SIZE):
             digest.update(chunk)
     return digest.hexdigest()
 
 
-def load_sidecar_lock(lock_path: Path) -> dict[str, object]:
+def load_sidecar_lock(lock_path: Path | str) -> dict[str, object]:
     """Load and minimally validate sidecar.lock.json."""
-    if not lock_path.is_file():
-        raise EngineMissingError(f"sidecar.lock.json not found: {lock_path}")
+    p = Path(lock_path)
+    if not p.is_file():
+        raise EngineMissingError(f"sidecar.lock.json not found: {p}")
     try:
-        raw = json.loads(lock_path.read_text(encoding="utf-8"))
+        raw = json.loads(p.read_text(encoding="utf-8"))
     except json.JSONDecodeError as exc:
         raise EngineMissingError(f"Invalid sidecar.lock.json: {exc}") from exc
     if not isinstance(raw, dict):
@@ -40,13 +42,14 @@ def load_sidecar_lock(lock_path: Path) -> dict[str, object]:
     return raw
 
 
-def verify_locked_binary(binary_path: Path, expected_sha256: str) -> str:
+def verify_locked_binary(binary_path: Path | str, expected_sha256: str) -> str:
     """Verify binary exists and matches expected SHA-256 hex digest."""
-    actual = sha256_file(binary_path)
+    p = Path(binary_path)
+    actual = sha256_file(p)
     normalized = expected_sha256.strip().lower()
     if actual.lower() != normalized:
         raise EngineMissingError(
-            f"SHA-256 mismatch for {binary_path.name}: expected {normalized}, got {actual}"
+            f"SHA-256 mismatch for {p.name}: expected {normalized}, got {actual}"
         )
     return actual
 
@@ -63,10 +66,28 @@ def current_platform_key(platform_name: str | None = None, machine: str | None =
     return f"linux-{arch}"
 
 
+def _fallback_userprofile_local(env: Mapping[str, str]) -> Path | None:
+    up = env.get("USERPROFILE", "").strip()
+    if not up:
+        return None
+    fb = Path(up) / "AppData" / "Local"
+    return fb if (fb / "ppt_workflow").exists() else None
+
+
 def default_local_app_data(env: Mapping[str, str]) -> Path:
     """Single source of truth for per-user engine storage across Windows/macOS/Linux."""
-    raw = env.get("LOCALAPPDATA") or env.get("XDG_DATA_HOME") or ""
-    return Path(raw) if raw.strip() else Path.home() / ".local" / "share"
+    override = env.get("PPTWF_LOCAL_APP_DATA", "").strip()
+    if override:
+        return Path(override)
+    raw = (env.get("LOCALAPPDATA") or env.get("XDG_DATA_HOME") or "").strip()
+    if raw:
+        candidate = Path(raw)
+        if not (candidate / "ppt_workflow").exists():
+            fb = _fallback_userprofile_local(env)
+            if fb is not None:
+                return fb
+        return candidate
+    return Path.home() / ".local" / "share"
 
 
 def resolve_officecli_spec(
@@ -109,7 +130,7 @@ def _resolve_lock_relpath(lock_data: dict[str, object], local_app_data: Path, *k
 
 
 def resolve_engine_paths(
-    repo_root: Path,
+    repo_root: Path | str,
     *,
     local_app_data: Path | None = None,
     workspaces_root: Path | None = None,
@@ -121,8 +142,8 @@ def resolve_engine_paths(
     machine: str | None = None,
 ) -> EnginePaths:
     """Resolve workspace and external engine paths purely via injected arguments."""
-    root = repo_root.resolve()
-    ws_root = (workspaces_root or (root / "workspaces")).resolve()
+    root = Path(repo_root).resolve()
+    ws_root = (Path(workspaces_root) if workspaces_root else (root / "workspaces")).resolve()
     lock_path = root / "sidecar.lock.json"
     lock_data = load_sidecar_lock(lock_path) if lock_path.is_file() else {}
 
@@ -132,12 +153,13 @@ def resolve_engine_paths(
     resolved_ppcli = powerpointcli_bin
 
     if local_app_data is not None:
-        base = local_app_data.resolve() / "ppt_workflow"
+        lad = Path(local_app_data).resolve()
+        base = lad / "ppt_workflow"
         spec = resolve_officecli_spec(lock_data, platform_name=platform_name, machine=machine) if lock_data else {}
         cli_rel = spec.get("localRelativePath", "")
-        resolved_cli = resolved_cli or (local_app_data.resolve() / Path(cli_rel.replace("\\", "/")) if cli_rel else None)
+        resolved_cli = resolved_cli or (lad / Path(cli_rel.replace("\\", "/")) if cli_rel else None)
         resolved_ppcli = resolved_ppcli or _resolve_lock_relpath(
-            lock_data, local_app_data, "optionalSidecars", "powerpointcli", "localRelativePath"
+            lock_data, lad, "optionalSidecars", "powerpointcli", "localRelativePath"
         )
         resolved_master = resolved_master or (base / "engines" / "ppt-master")
         resolved_effects = resolved_effects or (base / "assets" / "ppt-effects")
@@ -154,7 +176,7 @@ def resolve_engine_paths(
 
 
 def resolve_from_env_mapping(
-    repo_root: Path,
+    repo_root: Path | str,
     env: Mapping[str, str],
     *,
     platform_name: str | None = None,
@@ -162,18 +184,19 @@ def resolve_from_env_mapping(
 ) -> EnginePaths:
     """Resolve EnginePaths from an explicit environment mapping (DI-friendly)."""
     return resolve_engine_paths(
-        repo_root,
+        Path(repo_root),
         local_app_data=default_local_app_data(env),
         platform_name=platform_name,
         machine=machine,
     )
 
 
-def resolve_effect_dir(effects_root: Path | None, effect_id: str) -> Path:
+def resolve_effect_dir(effects_root: Path | str | None, effect_id: str) -> Path:
     """Resolve ASCII alias or numeric prefix (e.g. '016_sweep_glow') to real effect dir."""
-    if effects_root is None or not effects_root.is_dir():
+    root = Path(effects_root) if effects_root is not None else None
+    if root is None or not root.is_dir():
         raise EngineMissingError(f"Effects root not found for effect '{effect_id}': {effects_root}")
-    search_roots = [p for p in (effects_root / "effects", effects_root) if p.is_dir()]
+    search_roots = [p for p in (root / "effects", root) if p.is_dir()]
     for base in search_roots:
         exact = base / effect_id
         if exact.is_dir():
@@ -185,4 +208,4 @@ def resolve_effect_dir(effects_root: Path | None, effect_id: str) -> Path:
             hits = sorted(d for d in base.iterdir() if d.is_dir() and d.name.startswith(prefix))
             if hits:
                 return hits[0]
-    raise EngineMissingError(f"Effect recipe '{effect_id}' not found under {effects_root}")
+    raise EngineMissingError(f"Effect recipe '{effect_id}' not found under {root}")
